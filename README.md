@@ -62,6 +62,16 @@
 
 ---
 
+## Быстрое скачивание (Windows `.exe`)
+
+1. Скачайте готовый **`PeekPixel.exe`** со страницы [Releases (v1.0.0)](https://github.com/parzzi111222/PeekPixel/releases/latest).
+2. Запустите `PeekPixel.exe` напрямую или установите с ярлыком на рабочем столе и в меню «Пуск»:
+   ```powershell
+   powershell -ExecutionPolicy Bypass -File .\install_windows.ps1
+   ```
+
+---
+
 ## Установка и запуск (Dev-режим)
 
 ### Требования

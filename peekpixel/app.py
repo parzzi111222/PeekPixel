@@ -690,6 +690,15 @@ class PeekPixelApp(QObject):
 
 def run_application() -> int:
     """Create Qt application and start PeekPixel event loop."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+                "PeekPixel.DesktopCompanion.1"
+            )
+        except Exception:
+            pass
     qt_app = QApplication(sys.argv)
     controller = PeekPixelApp(qt_app)
     controller.start(show_welcome=True)

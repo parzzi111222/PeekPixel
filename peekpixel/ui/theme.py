@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+import sys
+
 from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QImage, QPixmap
@@ -23,8 +26,25 @@ def pil_to_qpixmap(img: Image.Image) -> QPixmap:
     return QPixmap.fromImage(qimg.copy())
 
 
+def _find_bundled_ico() -> Path | None:
+    candidates: list[Path] = []
+    if getattr(sys, "_MEIPASS", None):
+        candidates.append(Path(sys._MEIPASS) / "assets" / "peekpixel.ico")  # type: ignore[attr-defined]
+    candidates.append(Path(__file__).resolve().parents[2] / "assets" / "peekpixel.ico")
+    for c in candidates:
+        if c.is_file():
+            return c
+    return None
+
+
 def build_app_icon(preset_id: str = "cat_wizard") -> QIcon:
-    """Create a crisp nearest-neighbor multi-size QIcon from the mascot sprite."""
+    """Load the high-contrast bundled .ico (or render fallback from mascot sprite)."""
+    ico_path = _find_bundled_ico()
+    if ico_path is not None:
+        icon = QIcon(str(ico_path))
+        if not icon.isNull():
+            return icon
+
     anim = build_preset_animation(preset_id)
     base_pm = pil_to_qpixmap(anim.frames[0])
     icon = QIcon()
