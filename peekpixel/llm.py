@@ -1,0 +1,289 @@
+"""Gemini API client for contextual English phrase analysis."""
+
+from __future__ import annotations
+
+import json
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+import httpx
+
+from peekpixel.config import AISettings
+from peekpixel.database import ExampleSentence, VocabEntry
+
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
+
+AVAILABLE_MODELS: list[str] = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-2.5-pro",
+    "gemini-2.0-flash",
+]
+
+
+@dataclass
+class ExplanationResult:
+    phrase: str
+    base_form: str = ""
+    translation: str = ""
+    part_of_speech: str = ""
+    transcription: str = ""
+    cefr_level: str = "B1"
+    context_explanation: str = ""
+    nuances: str = ""
+    examples: list[ExampleSentence] = field(default_factory=list)
+    context_sentence: str = ""
+    source_app: str = ""
+
+    def to_vocab_entry(self) -> VocabEntry:
+        return VocabEntry(
+            phrase=self.phrase,
+            base_form=self.base_form,
+            translation=self.translation,
+            part_of_speech=self.part_of_speech,
+            transcription=self.transcription,
+            cefr_level=self.cefr_level,
+            context_sentence=self.context_sentence,
+            explanation=self.context_explanation,
+            nuances=self.nuances,
+            examples=list(self.examples),
+            source_app=self.source_app,
+        )
+
+
+class GeminiError(RuntimeError):
+    """User-friendly Gemini API error."""
+
+
+def build_system_prompt(settings: AISettings) -> str:
+    base_prompt = (
+        "You are PeekPixel, a friendly, concise, high-precision English learning companion "
+        "living on the user's Windows desktop.\n"
+        f"- Target learner English level (CEFR): {settings.english_level}.\n"
+        f"- Explanation & translation language: {settings.native_language}.\n"
+        "- Explain the selected English word, phrasal verb, idiom, or sentence specifically "
+        "in the context provided. Adapt vocabulary and depth strictly to the learner's level.\n"
+        "- Always respond with a valid JSON object matching this exact schema (no markdown fences):\n"
+        "{\n"
+        '  "phrase": "the exact key English word/phrase analyzed",\n'
+        '  "base_form": "dictionary / infinitive form if different, else empty string",\n'
+        '  "translation": "natural contextual translation in target language (short & clear)",\n'
+        '  "part_of_speech": "noun / verb / phrasal verb / idiom / expression / adj / etc.",\n'
+        '  "transcription": "IPA pronunciation like /ˈpɪk.səl/",\n'
+        '  "cefr_level": "A1|A2|B1|B2|C1|C2",\n'
+        '  "context_explanation": "2-3 concise sentences explaining what it means in this context",\n'
+        '  "nuances": "1-2 sentences on register (slang/formal), idiom literal vs figurative meaning, or common pitfalls",\n'
+        '  "examples": [\n'
+        '    {"en": "Natural example sentence 1", "ru": "Translation 1"},\n'
+        '    {"en": "Natural example sentence 2", "ru": "Translation 2"}\n'
+        "  ]\n"
+        "}\n"
+        "- Keep explanations crisp, warm, and immediately readable in a small desktop speech bubble."
+    )
+    extra = settings.custom_prompt.strip()
+    if extra:
+        base_prompt += f"\n\nAdditional user instructions:\n{extra}"
+    return base_prompt
+
+
+def build_user_prompt(
+    phrase: str,
+    context_sentence: str = "",
+    window_title: str = "",
+    follow_up: str = "",
+) -> str:
+    parts = [f'Target text to explain: "{phrase.strip()}"']
+    if context_sentence and context_sentence.strip() != phrase.strip():
+        parts.append(f'Surrounding context: "{context_sentence.strip()}"')
+    if window_title.strip():
+        parts.append(f"Source context (app/page title): {window_title.strip()}")
+    if follow_up.strip():
+        parts.append(f"User follow-up question: {follow_up.strip()}")
+    return "\n".join(parts)
+
+
+def parse_explanation_json(
+    raw_text: str,
+    *,
+    original_phrase: str,
+    context_sentence: str = "",
+    source_app: str = "",
+    default_level: str = "B1",
+) -> ExplanationResult:
+    """Parse structured JSON response from Gemini with resilient fallback."""
+    cleaned = raw_text.strip()
+    # Strip optional markdown code fences
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1)
+    else:
+        brace_start = cleaned.find("{")
+        brace_end = cleaned.rfind("}")
+        if brace_start != -1 and brace_end > brace_start:
+            cleaned = cleaned[brace_start : brace_end + 1]
+
+    try:
+        data: dict[str, Any] = json.loads(cleaned)
+    except json.JSONDecodeError:
+        return ExplanationResult(
+            phrase=original_phrase.strip(),
+            translation="",
+            cefr_level=default_level,
+            context_explanation=raw_text.strip()[:900],
+            context_sentence=context_sentence.strip(),
+            source_app=source_app,
+        )
+
+    raw_examples = data.get("examples") or []
+    examples: list[ExampleSentence] = []
+    if isinstance(raw_examples, list):
+        for item in raw_examples[:3]:
+            if isinstance(item, dict) and item.get("en"):
+                ru_val = item.get("ru") or item.get("translation") or ""
+                examples.append(
+                    ExampleSentence(en=str(item["en"]).strip(), ru=str(ru_val).strip())
+                )
+            elif isinstance(item, str) and item.strip():
+                examples.append(ExampleSentence(en=item.strip(), ru=""))
+
+    cefr = str(data.get("cefr_level") or default_level).strip().upper()
+    if cefr not in {"A1", "A2", "B1", "B2", "C1", "C2"}:
+        cefr = default_level
+
+    return ExplanationResult(
+        phrase=str(data.get("phrase") or original_phrase).strip(),
+        base_form=str(data.get("base_form") or "").strip(),
+        translation=str(data.get("translation") or "").strip(),
+        part_of_speech=str(data.get("part_of_speech") or "").strip(),
+        transcription=str(data.get("transcription") or "").strip(),
+        cefr_level=cefr,
+        context_explanation=str(data.get("context_explanation") or "").strip(),
+        nuances=str(data.get("nuances") or "").strip(),
+        examples=examples,
+        context_sentence=context_sentence.strip(),
+        source_app=source_app,
+    )
+
+
+class GeminiClient:
+    """Synchronous HTTP client for Gemini GenerateContent API (called from Qt worker threads)."""
+
+    def __init__(self, settings: AISettings) -> None:
+        self.settings = settings
+
+    def update_settings(self, settings: AISettings) -> None:
+        self.settings = settings
+
+    def explain(
+        self,
+        phrase: str,
+        *,
+        context_sentence: str = "",
+        window_title: str = "",
+        source_app: str = "",
+        follow_up: str = "",
+    ) -> ExplanationResult:
+        api_key = self.settings.api_key.strip()
+        if not api_key:
+            raise GeminiError(
+                "Не указан Gemini API ключ. Откройте Настройки → ИИ и обучение "
+                "и вставьте ваш API-ключ из Google AI Studio."
+            )
+
+        model = (self.settings.model or "gemini-2.5-flash").strip()
+        url = f"{GEMINI_API_BASE}/{model}:generateContent"
+        payload = {
+            "system_instruction": {
+                "parts": [{"text": build_system_prompt(self.settings)}]
+            },
+            "contents": [
+                {
+                    "role": "user",
+                    "parts": [
+                        {
+                            "text": build_user_prompt(
+                                phrase,
+                                context_sentence=context_sentence,
+                                window_title=window_title,
+                                follow_up=follow_up,
+                            )
+                        }
+                    ],
+                }
+            ],
+            "generationConfig": {
+                "temperature": float(self.settings.temperature),
+                "responseMimeType": "application/json",
+            },
+        }
+
+        try:
+            with httpx.Client(timeout=float(self.settings.timeout_seconds)) as client:
+                resp = client.post(
+                    url,
+                    params={"key": api_key},
+                    json=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+        except httpx.TimeoutException as exc:
+            raise GeminiError(
+                f"Превышено время ожидания ответа Gemini ({self.settings.timeout_seconds}с)."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise GeminiError(f"Ошибка сети при подключении к Gemini API: {exc}") from exc
+
+        if resp.status_code != 200:
+            detail = ""
+            try:
+                err_json = resp.json()
+                detail = err_json.get("error", {}).get("message", "")
+            except Exception:
+                detail = resp.text[:200]
+            if resp.status_code in (400, 401, 403):
+                raise GeminiError(f"Ошибка авторизации/ключа Gemini ({resp.status_code}): {detail}")
+            if resp.status_code == 429:
+                raise GeminiError("Превышен лимит запросов (429). Попробуйте через несколько секунд.")
+            raise GeminiError(f"Gemini API вернул ошибку {resp.status_code}: {detail}")
+
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise GeminiError("Gemini не вернул ответ (пустой список кандидатов).")
+
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+        if not text:
+            raise GeminiError("Gemini вернул пустой текст ответа.")
+
+        return parse_explanation_json(
+            text,
+            original_phrase=phrase,
+            context_sentence=context_sentence,
+            source_app=source_app,
+            default_level=self.settings.english_level,
+        )
+
+    def test_connection(self) -> tuple[bool, str]:
+        """Verify API key and selected model with a minimal ping request."""
+        api_key = self.settings.api_key.strip()
+        if not api_key:
+            return False, "Введите Gemini API ключ."
+        model = (self.settings.model or "gemini-2.5-flash").strip()
+        url = f"{GEMINI_API_BASE}/{model}:generateContent"
+        payload = {
+            "contents": [{"role": "user", "parts": [{"text": "Reply with OK"}]}],
+            "generationConfig": {"maxOutputTokens": 8},
+        }
+        try:
+            with httpx.Client(timeout=12.0) as client:
+                resp = client.post(url, params={"key": api_key}, json=payload)
+            if resp.status_code == 200:
+                return True, f"Подключение успешно ({model})!"
+            try:
+                msg = resp.json().get("error", {}).get("message", resp.text[:160])
+            except Exception:
+                msg = resp.text[:160]
+            return False, f"Ошибка {resp.status_code}: {msg}"
+        except Exception as exc:
+            return False, f"Сбой соединения: {exc}"

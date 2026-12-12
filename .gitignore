@@ -1,0 +1,40 @@
+# Python / virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Build / packaging artifacts
+build/
+dist/
+*.egg-info/
+
+# Local user data, databases, API keys, secrets, custom uploaded sprites
+.env
+.env.*
+*.env
+config.json
+local_config.json
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+data/
+sprites/
+secrets/
+*.key
+
+# OS / IDE temporary files
+.DS_Store
+Thumbs.db
+desktop.ini
+*.log
+*.tmp
+.vscode/
+.idea/
