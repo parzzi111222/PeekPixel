@@ -15,10 +15,13 @@ from peekpixel.database import ExampleSentence, VocabEntry
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
 AVAILABLE_MODELS: list[str] = [
-    "gemini-2.5-flash",
-    "gemini-2.5-flash-lite",
-    "gemini-2.5-pro",
-    "gemini-2.0-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
+    "gemini-3.1-flash-lite",
+    "gemini-3.1-pro-preview",
+    "gemini-pro-latest",
 ]
 
 
@@ -62,21 +65,22 @@ def build_system_prompt(settings: AISettings) -> str:
         "living on the user's Windows desktop.\n"
         f"- Target learner English level (CEFR): {settings.english_level}.\n"
         f"- Explanation & translation language: {settings.native_language}.\n"
+        f"- IMPORTANT: Write 'translation', 'context_explanation', 'nuances', and 'examples[].ru' STRICTLY in {settings.native_language}!\n"
         "- Explain the selected English word, phrasal verb, idiom, or sentence specifically "
         "in the context provided. Adapt vocabulary and depth strictly to the learner's level.\n"
         "- Always respond with a valid JSON object matching this exact schema (no markdown fences):\n"
         "{\n"
         '  "phrase": "the exact key English word/phrase analyzed",\n'
         '  "base_form": "dictionary / infinitive form if different, else empty string",\n'
-        '  "translation": "natural contextual translation in target language (short & clear)",\n'
+        f'  "translation": "natural contextual translation in {settings.native_language} (short & clear)",\n'
         '  "part_of_speech": "noun / verb / phrasal verb / idiom / expression / adj / etc.",\n'
         '  "transcription": "IPA pronunciation like /ˈpɪk.səl/",\n'
         '  "cefr_level": "A1|A2|B1|B2|C1|C2",\n'
-        '  "context_explanation": "2-3 concise sentences explaining what it means in this context",\n'
-        '  "nuances": "1-2 sentences on register (slang/formal), idiom literal vs figurative meaning, or common pitfalls",\n'
+        f'  "context_explanation": "2-3 concise sentences IN {settings.native_language} explaining what it means in this context",\n'
+        f'  "nuances": "1-2 sentences IN {settings.native_language} on register (slang/formal), idiom literal vs figurative meaning, or common pitfalls",\n'
         '  "examples": [\n'
-        '    {"en": "Natural example sentence 1", "ru": "Translation 1"},\n'
-        '    {"en": "Natural example sentence 2", "ru": "Translation 2"}\n'
+        f'    {{"en": "Natural English example sentence 1", "ru": "Translation 1 in {settings.native_language}"}},\n'
+        f'    {{"en": "Natural English example sentence 2", "ru": "Translation 2 in {settings.native_language}"}}\n'
         "  ]\n"
         "}\n"
         "- Keep explanations crisp, warm, and immediately readable in a small desktop speech bubble."
@@ -191,7 +195,7 @@ class GeminiClient:
                 "и вставьте ваш API-ключ из Google AI Studio."
             )
 
-        model = (self.settings.model or "gemini-2.5-flash").strip()
+        model = (self.settings.model or "gemini-3.5-flash-lite").strip()
         url = f"{GEMINI_API_BASE}/{model}:generateContent"
         payload = {
             "system_instruction": {
@@ -244,6 +248,11 @@ class GeminiClient:
                 raise GeminiError(f"Ошибка авторизации/ключа Gemini ({resp.status_code}): {detail}")
             if resp.status_code == 429:
                 raise GeminiError("Превышен лимит запросов (429). Попробуйте через несколько секунд.")
+            if resp.status_code == 404:
+                raise GeminiError(
+                    f"Модель «{model}» недоступна (404): {detail}\n"
+                    "Выберите «gemini-3.5-flash-lite» или «gemini-flash-lite-latest» в Настройках."
+                )
             raise GeminiError(f"Gemini API вернул ошибку {resp.status_code}: {detail}")
 
         data = resp.json()
@@ -252,7 +261,11 @@ class GeminiClient:
             raise GeminiError("Gemini не вернул ответ (пустой список кандидатов).")
 
         parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(str(p.get("text", "")) for p in parts if isinstance(p, dict)).strip()
+        text = "".join(
+            str(p.get("text", ""))
+            for p in parts
+            if isinstance(p, dict) and not p.get("thought")
+        ).strip()
         if not text:
             raise GeminiError("Gemini вернул пустой текст ответа.")
 
@@ -264,26 +277,65 @@ class GeminiClient:
             default_level=self.settings.english_level,
         )
 
+    def list_available_models(self) -> list[str]:
+        """Fetch live text-capable Gemini models available for the configured API key."""
+        api_key = self.settings.api_key.strip()
+        if not api_key:
+            return list(AVAILABLE_MODELS)
+        try:
+            with httpx.Client(timeout=12.0) as client:
+                resp = client.get(GEMINI_API_BASE, params={"key": api_key})
+            if resp.status_code != 200:
+                return list(AVAILABLE_MODELS)
+            names: list[str] = []
+            for item in resp.json().get("models", []):
+                methods = item.get("supportedGenerationMethods") or []
+                if "generateContent" not in methods:
+                    continue
+                raw_name = str(item.get("name", ""))
+                short = raw_name.removeprefix("models/")
+                low = short.lower()
+                if not low.startswith("gemini"):
+                    continue
+                if any(
+                    skip in low
+                    for skip in (
+                        "tts",
+                        "image",
+                        "transcribe",
+                        "robotics",
+                        "computer-use",
+                        "nano-banana",
+                    )
+                ):
+                    continue
+                names.append(short)
+            preferred = [m for m in AVAILABLE_MODELS if m in names]
+            rest = [m for m in names if m not in preferred]
+            return preferred + rest if (preferred or rest) else list(AVAILABLE_MODELS)
+        except Exception:
+            return list(AVAILABLE_MODELS)
+
     def test_connection(self) -> tuple[bool, str]:
         """Verify API key and selected model with a minimal ping request."""
         api_key = self.settings.api_key.strip()
         if not api_key:
             return False, "Введите Gemini API ключ."
-        model = (self.settings.model or "gemini-2.5-flash").strip()
+        model = (self.settings.model or "gemini-3.5-flash-lite").strip()
         url = f"{GEMINI_API_BASE}/{model}:generateContent"
         payload = {
             "contents": [{"role": "user", "parts": [{"text": "Reply with OK"}]}],
-            "generationConfig": {"maxOutputTokens": 8},
+            "generationConfig": {"maxOutputTokens": 128},
         }
         try:
-            with httpx.Client(timeout=12.0) as client:
+            with httpx.Client(timeout=20.0) as client:
                 resp = client.post(url, params={"key": api_key}, json=payload)
             if resp.status_code == 200:
                 return True, f"Подключение успешно ({model})!"
             try:
-                msg = resp.json().get("error", {}).get("message", resp.text[:160])
+                msg = resp.json().get("error", {}).get("message", resp.text[:180])
             except Exception:
-                msg = resp.text[:160]
+                msg = resp.text[:180]
             return False, f"Ошибка {resp.status_code}: {msg}"
         except Exception as exc:
             return False, f"Сбой соединения: {exc}"

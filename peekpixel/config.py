@@ -147,7 +147,7 @@ class OverlaySettings(BaseModel):
 
 class AISettings(BaseModel):
     api_key: str = ""
-    model: str = "gemini-2.5-flash"
+    model: str = "gemini-3.5-flash-lite"
     english_level: Literal["A1", "A2", "B1", "B2", "C1", "C2"] = "B1"
     native_language: str = "Русский"
     custom_prompt: str = ""
@@ -215,6 +215,9 @@ class ConfigManager:
             cfg = AppConfig.model_validate(raw)
         except Exception:
             cfg = AppConfig()
+        # Migrate deprecated default models automatically
+        if cfg.ai.model in ("gemini-2.5-flash", "gemini-2.0-flash", "gemini-2.5-flash-lite"):
+            cfg.ai.model = "gemini-3.5-flash-lite"
         self._apply_env_fallback(cfg)
         return cfg
 

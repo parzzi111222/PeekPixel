@@ -42,7 +42,7 @@ from peekpixel.ui.pixelizer_studio import PixelizerStudioWidget
 
 
 class _ApiTestWorker(QThread):
-    finished_test = Signal(bool, str)
+    finished_test = Signal(bool, str, list)
 
     def __init__(self, settings: AISettings) -> None:
         super().__init__()
@@ -51,7 +51,8 @@ class _ApiTestWorker(QThread):
     def run(self) -> None:
         client = GeminiClient(self._settings)
         ok, msg = client.test_connection()
-        self.finished_test.emit(ok, msg)
+        models = client.list_available_models()
+        self.finished_test.emit(ok, msg, models)
 
 
 class SettingsWindow(QDialog):
@@ -528,7 +529,7 @@ class SettingsWindow(QDialog):
         c.character = self._studio.current_settings()
 
         c.ai.api_key = self._ed_api_key.text().strip()
-        c.ai.model = self._cmb_model.currentText().strip() or "gemini-2.5-flash"
+        c.ai.model = self._cmb_model.currentText().strip() or "gemini-3.5-flash-lite"
         c.ai.english_level = self._cmb_level.currentData() or "B1"
         c.ai.native_language = self._cmb_lang.currentText().strip() or "Русский"
         c.ai.custom_prompt = self._ed_custom_prompt.toPlainText().strip()
@@ -584,7 +585,7 @@ class SettingsWindow(QDialog):
     def _test_api_connection(self) -> None:
         temp_ai = self._config.ai.model_copy(deep=True)
         temp_ai.api_key = self._ed_api_key.text().strip()
-        temp_ai.model = self._cmb_model.currentText().strip() or "gemini-2.5-flash"
+        temp_ai.model = self._cmb_model.currentText().strip() or "gemini-3.5-flash-lite"
 
         self._btn_test_api.setEnabled(False)
         self._lbl_api_status.setText("Проверка подключения к Gemini API…")
@@ -593,8 +594,17 @@ class SettingsWindow(QDialog):
         self._test_worker.finished_test.connect(self._on_api_test_done)
         self._test_worker.start()
 
-    def _on_api_test_done(self, ok: bool, msg: str) -> None:
+    def _on_api_test_done(self, ok: bool, msg: str, models: list) -> None:
         self._btn_test_api.setEnabled(True)
+        if models:
+            current = self._cmb_model.currentText().strip()
+            self._cmb_model.blockSignals(True)
+            self._cmb_model.clear()
+            for m in models:
+                self._cmb_model.addItem(m)
+            if current:
+                self._cmb_model.setCurrentText(current)
+            self._cmb_model.blockSignals(False)
         prefix = "✓ " if ok else "✕ "
         self._lbl_api_status.setText(prefix + msg)
 
