@@ -170,6 +170,54 @@ def parse_explanation_json(
     )
 
 
+def normalize_proxy_url(raw: str) -> str | None:
+    """Normalize user-entered HTTP/HTTPS/SOCKS5 proxy string."""
+    val = (raw or "").strip()
+    if not val:
+        return None
+    if "://" not in val:
+        val = f"http://{val}"
+    return val
+
+
+def format_gemini_http_error(resp: httpx.Response, model: str) -> str:
+    """Turn raw Gemini / Google frontend HTTP errors into clear user-friendly messages."""
+    content_type = (resp.headers.get("content-type") or "").lower()
+    body_text = resp.text or ""
+    is_html = "text/html" in content_type or "<html" in body_text[:300].lower() or "<!doctype" in body_text[:120].lower()
+
+    if resp.status_code == 403 and is_html:
+        return (
+            "Доступ к Gemini API заблокирован для вашего региона (403). "
+            "Включите системный VPN или укажите HTTP/SOCKS5 прокси в Настройках → ИИ и обучение."
+        )
+
+    detail = ""
+    if not is_html:
+        try:
+            detail = str(resp.json().get("error", {}).get("message", "")).strip()
+        except Exception:
+            detail = body_text[:200].strip()
+    else:
+        detail = f"HTTP {resp.status_code} (HTML-ответ от сервера)"
+
+    if resp.status_code in (400, 401, 403):
+        if "location is not supported" in detail.lower():
+            return (
+                "Регион не поддерживается Gemini API. "
+                "Включите системный VPN или укажите прокси в Настройках → ИИ и обучение."
+            )
+        return f"Ошибка авторизации/ключа Gemini ({resp.status_code}): {detail}"
+    if resp.status_code == 404:
+        return (
+            f"Модель «{model}» недоступна (404): {detail}\n"
+            "Выберите «gemini-3.5-flash-lite» или «gemini-flash-lite-latest» в Настройках."
+        )
+    if resp.status_code == 429:
+        return "Превышен лимит запросов (429). Попробуйте через несколько секунд."
+    return f"Gemini API вернул ошибку {resp.status_code}: {detail}"
+
+
 class GeminiClient:
     """Synchronous HTTP client for Gemini GenerateContent API (called from Qt worker threads)."""
 
@@ -178,6 +226,12 @@ class GeminiClient:
 
     def update_settings(self, settings: AISettings) -> None:
         self.settings = settings
+
+    def _build_http_client(self, timeout: float) -> httpx.Client:
+        proxy = normalize_proxy_url(self.settings.proxy_url)
+        if proxy:
+            return httpx.Client(proxy=proxy, timeout=timeout, trust_env=False)
+        return httpx.Client(timeout=timeout)
 
     def explain(
         self,
@@ -223,13 +277,17 @@ class GeminiClient:
         }
 
         try:
-            with httpx.Client(timeout=float(self.settings.timeout_seconds)) as client:
+            with self._build_http_client(float(self.settings.timeout_seconds)) as client:
                 resp = client.post(
                     url,
                     params={"key": api_key},
                     json=payload,
                     headers={"Content-Type": "application/json"},
                 )
+        except httpx.ProxyError as exc:
+            raise GeminiError(
+                f"Ошибка подключения через прокси: проверьте адрес, порт и логин/пароль. ({exc})"
+            ) from exc
         except httpx.TimeoutException as exc:
             raise GeminiError(
                 f"Превышено время ожидания ответа Gemini ({self.settings.timeout_seconds}с)."
@@ -238,22 +296,7 @@ class GeminiClient:
             raise GeminiError(f"Ошибка сети при подключении к Gemini API: {exc}") from exc
 
         if resp.status_code != 200:
-            detail = ""
-            try:
-                err_json = resp.json()
-                detail = err_json.get("error", {}).get("message", "")
-            except Exception:
-                detail = resp.text[:200]
-            if resp.status_code in (400, 401, 403):
-                raise GeminiError(f"Ошибка авторизации/ключа Gemini ({resp.status_code}): {detail}")
-            if resp.status_code == 429:
-                raise GeminiError("Превышен лимит запросов (429). Попробуйте через несколько секунд.")
-            if resp.status_code == 404:
-                raise GeminiError(
-                    f"Модель «{model}» недоступна (404): {detail}\n"
-                    "Выберите «gemini-3.5-flash-lite» или «gemini-flash-lite-latest» в Настройках."
-                )
-            raise GeminiError(f"Gemini API вернул ошибку {resp.status_code}: {detail}")
+            raise GeminiError(format_gemini_http_error(resp, model))
 
         data = resp.json()
         candidates = data.get("candidates") or []
@@ -283,7 +326,7 @@ class GeminiClient:
         if not api_key:
             return list(AVAILABLE_MODELS)
         try:
-            with httpx.Client(timeout=12.0) as client:
+            with self._build_http_client(12.0) as client:
                 resp = client.get(GEMINI_API_BASE, params={"key": api_key})
             if resp.status_code != 200:
                 return list(AVAILABLE_MODELS)
@@ -317,7 +360,7 @@ class GeminiClient:
             return list(AVAILABLE_MODELS)
 
     def test_connection(self) -> tuple[bool, str]:
-        """Verify API key and selected model with a minimal ping request."""
+        """Verify API key, optional proxy, and selected model with a minimal ping request."""
         api_key = self.settings.api_key.strip()
         if not api_key:
             return False, "Введите Gemini API ключ."
@@ -328,14 +371,15 @@ class GeminiClient:
             "generationConfig": {"maxOutputTokens": 128},
         }
         try:
-            with httpx.Client(timeout=20.0) as client:
+            with self._build_http_client(20.0) as client:
                 resp = client.post(url, params={"key": api_key}, json=payload)
             if resp.status_code == 200:
-                return True, f"Подключение успешно ({model})!"
-            try:
-                msg = resp.json().get("error", {}).get("message", resp.text[:180])
-            except Exception:
-                msg = resp.text[:180]
-            return False, f"Ошибка {resp.status_code}: {msg}"
+                via = " (через прокси)" if normalize_proxy_url(self.settings.proxy_url) else ""
+                return True, f"Подключение успешно ({model}){via}!"
+            return False, format_gemini_http_error(resp, model)
+        except httpx.ProxyError as exc:
+            return False, f"Ошибка прокси: проверьте адрес, порт и логин/пароль ({exc})"
+        except ValueError as exc:
+            return False, f"Некорректный адрес прокси: {exc}"
         except Exception as exc:
             return False, f"Сбой соединения: {exc}"

@@ -148,6 +148,7 @@ class OverlaySettings(BaseModel):
 class AISettings(BaseModel):
     api_key: str = ""
     model: str = "gemini-3.5-flash-lite"
+    proxy_url: str = ""
     english_level: Literal["A1", "A2", "B1", "B2", "C1", "C2"] = "B1"
     native_language: str = "Русский"
     custom_prompt: str = ""

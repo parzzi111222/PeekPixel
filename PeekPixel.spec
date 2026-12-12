@@ -15,6 +15,7 @@ a = Analysis(
         "comtypes.stream",
         "pydantic",
         "pydantic.deprecated.decorator",
+        "socksio",
     ],
     hookspath=[],
     hooksconfig={},

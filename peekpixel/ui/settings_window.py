@@ -173,6 +173,26 @@ class SettingsWindow(QDialog):
             self._cmb_model.addItem(m)
         f_api.addRow("Модель:", self._cmb_model)
 
+        proxy_row = QHBoxLayout()
+        self._ed_proxy = QLineEdit()
+        self._ed_proxy.setPlaceholderText(
+            "http://user:pass@host:port  или  socks5://127.0.0.1:10808 (необязательно)"
+        )
+        self._btn_clear_proxy = QPushButton("✕")
+        self._btn_clear_proxy.setToolTip("Очистить прокси")
+        self._btn_clear_proxy.setFixedWidth(34)
+        self._btn_clear_proxy.clicked.connect(self._ed_proxy.clear)
+        proxy_row.addWidget(self._ed_proxy, 1)
+        proxy_row.addWidget(self._btn_clear_proxy)
+        f_api.addRow("Прокси (HTTP/SOCKS5):", proxy_row)
+
+        proxy_hint = QLabel(
+            "Нужен, если Gemini API недоступен в вашем регионе без VPN. Поддерживаются HTTP, HTTPS и SOCKS5."
+        )
+        proxy_hint.setObjectName("Muted")
+        proxy_hint.setWordWrap(True)
+        f_api.addRow("", proxy_hint)
+
         self._cmb_level = QComboBox()
         for lvl, desc in [
             ("A1", "A1 — Beginner"),
@@ -475,6 +495,7 @@ class SettingsWindow(QDialog):
         # AI & SRS
         self._ed_api_key.setText(c.ai.api_key)
         self._cmb_model.setCurrentText(c.ai.model)
+        self._ed_proxy.setText(c.ai.proxy_url)
         idx = self._cmb_level.findData(c.ai.english_level)
         self._cmb_level.setCurrentIndex(max(0, idx))
         self._cmb_lang.setCurrentText(c.ai.native_language)
@@ -530,6 +551,7 @@ class SettingsWindow(QDialog):
 
         c.ai.api_key = self._ed_api_key.text().strip()
         c.ai.model = self._cmb_model.currentText().strip() or "gemini-3.5-flash-lite"
+        c.ai.proxy_url = self._ed_proxy.text().strip()
         c.ai.english_level = self._cmb_level.currentData() or "B1"
         c.ai.native_language = self._cmb_lang.currentText().strip() or "Русский"
         c.ai.custom_prompt = self._ed_custom_prompt.toPlainText().strip()
@@ -586,6 +608,7 @@ class SettingsWindow(QDialog):
         temp_ai = self._config.ai.model_copy(deep=True)
         temp_ai.api_key = self._ed_api_key.text().strip()
         temp_ai.model = self._cmb_model.currentText().strip() or "gemini-3.5-flash-lite"
+        temp_ai.proxy_url = self._ed_proxy.text().strip()
 
         self._btn_test_api.setEnabled(False)
         self._lbl_api_status.setText("Проверка подключения к Gemini API…")
