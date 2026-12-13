@@ -1,13 +1,14 @@
-"""Privacy exclusion engine, password-field checks, and fullscreen/gaming detection."""
+"""Privacy exclusion engine, password-field checks, and cross-platform fullscreen/gaming detection."""
 
 from __future__ import annotations
 
 import ctypes
-from ctypes import wintypes
-from dataclasses import dataclass, field
+import subprocess
+from dataclasses import dataclass
 from datetime import datetime, timezone
 
 from peekpixel.config import PrivacySettings
+from peekpixel.platform_utils import IS_MACOS, IS_WINDOWS
 
 
 @dataclass
@@ -34,7 +35,7 @@ class BlockedEvent:
 
 
 class PrivacyGuard:
-    """Enforces on-demand exclusion rules before any text/screen capture occurs."""
+    """Enforces exclusion rules before any text/context/screen capture occurs."""
 
     def __init__(self, settings: PrivacySettings) -> None:
         self.settings = settings
@@ -50,12 +51,14 @@ class PrivacyGuard:
             )
 
         proc_lower = (ctx.process_name or "").strip().lower()
+        proc_stem = proc_lower.removesuffix(".exe").removesuffix(".app")
         if proc_lower:
             for raw_rule in self.settings.excluded_processes:
                 rule = raw_rule.strip().lower()
                 if not rule:
                     continue
-                if proc_lower == rule or proc_lower == f"{rule}.exe" or f"{proc_lower}.exe" == rule:
+                rule_stem = rule.removesuffix(".exe").removesuffix(".app")
+                if proc_lower == rule or proc_stem == rule_stem:
                     return self._record_block(
                         f"Приложение «{ctx.process_name}» находится в списке исключений",
                         f"process:{rule}",
@@ -73,7 +76,7 @@ class PrivacyGuard:
 
         ctrl_lower = (ctx.focused_control_name or "").strip().lower()
         if self.settings.block_password_fields and ctrl_lower:
-            for pw_hint in ("password", "пароль", "passcode", "cvv", "pin code"):
+            for pw_hint in ("password", "пароль", "passcode", "cvv", "pin code", "securetext"):
                 if pw_hint in ctrl_lower:
                     return self._record_block(
                         "Обнаружено защищённое поле ввода",
@@ -96,7 +99,7 @@ class PrivacyGuard:
         return PrivacyDecision(allowed=False, reason=reason, matched_rule=rule)
 
 
-# --- Lightweight Windows Fullscreen / Gaming Detector (no screen content reading) ---
+# --- Lightweight Fullscreen / Gaming Detector (inspects only window geometry, never content) ---
 
 QUNS_BUSY = 2
 QUNS_RUNNING_D3D_FULL_SCREEN = 3
@@ -106,30 +109,27 @@ _DESKTOP_CLASSES = frozenset(
     {"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "DV2ControlHost"}
 )
 
+if IS_WINDOWS:
+    from ctypes import wintypes
 
-class _RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
+    class _RECT(ctypes.Structure):
+        _fields_ = [
+            ("left", ctypes.c_long),
+            ("top", ctypes.c_long),
+            ("right", ctypes.c_long),
+            ("bottom", ctypes.c_long),
+        ]
+
+    class _MONITORINFO(ctypes.Structure):
+        _fields_ = [
+            ("cbSize", wintypes.DWORD),
+            ("rcMonitor", _RECT),
+            ("rcWork", _RECT),
+            ("dwFlags", wintypes.DWORD),
+        ]
 
 
-class _MONITORINFO(ctypes.Structure):
-    _fields_ = [
-        ("cbSize", wintypes.DWORD),
-        ("rcMonitor", _RECT),
-        ("rcWork", _RECT),
-        ("dwFlags", wintypes.DWORD),
-    ]
-
-
-def is_fullscreen_or_game_active(own_pid: int | None = None) -> bool:
-    """Detect whether a fullscreen app/game is currently focused on Windows.
-
-    Inspects ONLY window geometry and shell notification state (never pixels or text).
-    """
+def _is_fullscreen_windows(own_pid: int | None = None) -> bool:
     try:
         shell32 = ctypes.windll.shell32
         state = ctypes.c_int(0)
@@ -164,8 +164,7 @@ def is_fullscreen_or_game_active(own_pid: int | None = None) -> bool:
         if not user32.GetWindowRect(hwnd, ctypes.byref(rect)):
             return False
 
-        MONITOR_DEFAULTTONEAREST = 2
-        hmon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+        hmon = user32.MonitorFromWindow(hwnd, 2)
         if not hmon:
             return False
 
@@ -182,7 +181,7 @@ def is_fullscreen_or_game_active(own_pid: int | None = None) -> bool:
         if mon_w <= 0 or mon_h <= 0:
             return False
 
-        covers_monitor = (
+        return bool(
             rect.left <= mon.left + 2
             and rect.top <= mon.top + 2
             and rect.right >= mon.right - 2
@@ -190,6 +189,37 @@ def is_fullscreen_or_game_active(own_pid: int | None = None) -> bool:
             and win_w >= mon_w - 4
             and win_h >= mon_h - 4
         )
-        return bool(covers_monitor)
     except Exception:
         return False
+
+
+def _is_fullscreen_macos(own_pid: int | None = None) -> bool:
+    """Lightweight macOS fullscreen check via AppKit/Quartz window bounds (no pixels read)."""
+    try:
+        script = (
+            'tell application "System Events"\n'
+            "  set frontApp to first application process whose frontmost is true\n"
+            "  if (count of windows of frontApp) > 0 then\n"
+            '    return value of attribute "AXFullScreen" of front window of frontApp\n'
+            "  end if\n"
+            "end tell\n"
+            "return false"
+        )
+        proc = subprocess.run(
+            ["osascript", "-e", script],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        return proc.stdout.strip().lower() == "true"
+    except Exception:
+        return False
+
+
+def is_fullscreen_or_game_active(own_pid: int | None = None) -> bool:
+    """Detect whether a fullscreen app/game is currently focused on Windows or macOS."""
+    if IS_WINDOWS:
+        return _is_fullscreen_windows(own_pid=own_pid)
+    if IS_MACOS:
+        return _is_fullscreen_macos(own_pid=own_pid)
+    return False

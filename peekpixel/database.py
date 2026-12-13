@@ -113,9 +113,10 @@ def compute_sm2_update(
     else:
         new_lapses = lapses
         if repetitions == 0:
-            new_interval = 0.5 if q == 3 else (1.0 if q == 4 else 3.0)
+            # Cadence: today -> in 2 days -> in 7 days (like PeekO "сегодня / через 2 дня / через неделю")
+            new_interval = 1.0 if q == 3 else (2.0 if q == 4 else 4.0)
         elif repetitions == 1:
-            new_interval = 2.0 if q == 3 else (4.0 if q == 4 else 7.0)
+            new_interval = 4.0 if q == 3 else (7.0 if q == 4 else 10.0)
         else:
             mult = ef * (0.85 if q == 3 else (1.0 if q == 4 else 1.25))
             new_interval = max(1.0, round(interval_days * mult, 2))
@@ -416,6 +417,14 @@ class VocabularyDB:
                 (exclude_id, count),
             ).fetchall()
         return [str(r["translation"]) for r in rows]
+
+    def get_recent_phrases(self, limit: int = 25) -> list[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT phrase FROM vocabulary ORDER BY created_at DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+        return [str(r["phrase"]) for r in rows]
 
     def record_review(
         self, entry_id: int, quality: int, now: datetime | None = None

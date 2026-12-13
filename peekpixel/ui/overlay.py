@@ -1,4 +1,4 @@
-"""Transparent always-on-top pixel-art desktop companion overlay widget."""
+"""Transparent always-on-top pixel-art desktop companion overlay widget (low-RAM & adaptive FPS)."""
 
 from __future__ import annotations
 
@@ -14,7 +14,6 @@ from PySide6.QtGui import (
     QFont,
     QMouseEvent,
     QPainter,
-    QPainterPath,
     QPen,
     QPixmap,
     QWheelEvent,
@@ -29,17 +28,19 @@ from PySide6.QtWidgets import (
 )
 
 from peekpixel.config import OverlaySettings
-from peekpixel.pixelizer import SpriteAnimation
+from peekpixel.platform_utils import configure_macos_overlay_window
+from peekpixel.sprite_cache import CachedSprite
 from peekpixel.ui.theme import get_theme_palette, pil_to_qpixmap
 
 CharacterState = Literal["idle", "thinking", "talking", "happy", "dnd"]
 
 
 class CharacterOverlay(QWidget):
-    """Frameless transparent always-on-top pixel companion with animations & hover controls."""
+    """Frameless transparent always-on-top pixel companion with adaptive low-CPU animations."""
 
     explain_requested = Signal()
     ocr_requested = Signal()
+    screen_quiz_requested = Signal()
     input_requested = Signal()
     review_requested = Signal()
     vocabulary_requested = Signal()
@@ -51,10 +52,11 @@ class CharacterOverlay(QWidget):
     scale_changed = Signal(float)
     clicked = Signal()
 
-    def __init__(self, settings: OverlaySettings, animation: SpriteAnimation) -> None:
+    def __init__(self, settings: OverlaySettings, sprite_source: CachedSprite | object) -> None:
         super().__init__()
         self._settings = settings
-        self._animation = animation
+        self._pixel_width = 20
+        self._pixel_height = 20
         self._pixmaps: list[QPixmap] = []
         self._durations_ms: list[int] = [300]
         self._frame_index = 0
@@ -76,18 +78,17 @@ class CharacterOverlay(QWidget):
         self._setup_window()
         self._setup_hover_dock()
 
-        # 33ms smooth animation loop for bobbing, sparkles, thought bubbles
+        # Adaptive animation timer (75ms in calm idle, 35ms during active states, stopped when hidden)
         self._anim_timer = QTimer(self)
-        self._anim_timer.setInterval(33)
+        self._anim_timer.setInterval(75)
         self._anim_timer.timeout.connect(self._on_anim_tick)
-        self._anim_timer.start()
 
         # Sprite frame cycling timer
         self._frame_timer = QTimer(self)
         self._frame_timer.setSingleShot(True)
         self._frame_timer.timeout.connect(self._advance_frame)
 
-        self.set_animation(animation)
+        self.set_sprite(sprite_source)
         self.apply_settings(settings)
 
     def _setup_window(self) -> None:
@@ -106,7 +107,6 @@ class CharacterOverlay(QWidget):
         self.customContextMenuRequested.connect(self._show_context_menu)
 
     def _setup_hover_dock(self) -> None:
-        """Compact unobtrusive floating action pill shown when hovering the character."""
         self._dock = QFrame(self)
         self._dock.setObjectName("HoverDock")
         layout = QHBoxLayout(self._dock)
@@ -155,14 +155,28 @@ class CharacterOverlay(QWidget):
             """
         )
 
-    def set_animation(self, animation: SpriteAnimation) -> None:
-        self._animation = animation
-        self._pixmaps = [pil_to_qpixmap(f) for f in animation.frames]
-        self._durations_ms = list(animation.durations_ms) or [300]
+    def set_sprite(self, sprite_source: CachedSprite | object) -> None:
+        """Load sprite frames either directly from cached PNG files (zero PIL/numpy) or SpriteAnimation."""
+        if isinstance(sprite_source, CachedSprite):
+            self._pixmaps = [QPixmap(str(p)) for p in sprite_source.frame_paths]
+            self._durations_ms = list(sprite_source.durations_ms) or [300]
+            self._pixel_width = max(1, sprite_source.pixel_width)
+            self._pixel_height = max(1, sprite_source.pixel_height)
+        else:
+            # SpriteAnimation object
+            self._pixmaps = [pil_to_qpixmap(f) for f in sprite_source.frames]  # type: ignore[attr-defined]
+            self._durations_ms = list(sprite_source.durations_ms) or [300]  # type: ignore[attr-defined]
+            self._pixel_width = max(1, int(sprite_source.pixel_width))  # type: ignore[attr-defined]
+            self._pixel_height = max(1, int(sprite_source.pixel_height))  # type: ignore[attr-defined]
+
         self._frame_index = 0
         self._update_geometry_for_scale()
-        self._schedule_next_frame()
+        if self.isVisible():
+            self._schedule_next_frame()
         self.update()
+
+    # Keep backward-compatible alias
+    set_animation = set_sprite
 
     def apply_settings(self, settings: OverlaySettings) -> None:
         prev_on_top = self._settings.always_on_top
@@ -182,11 +196,10 @@ class CharacterOverlay(QWidget):
         self.update()
 
     def _compute_sprite_draw_size(self) -> QSize:
-        pw = max(1, self._animation.pixel_width)
-        ph = max(1, self._animation.pixel_height)
+        pw = max(1, self._pixel_width)
+        ph = max(1, self._pixel_height)
         target_longest = int(round(self._settings.base_display_px * self._settings.scale))
         target_longest = max(48, min(320, target_longest))
-        # Prefer crisp integer multiple when reasonably close, else exact nearest-neighbor aspect fit
         longest = max(pw, ph)
         ratio = target_longest / float(longest)
         if ratio >= 2.0:
@@ -230,11 +243,24 @@ class CharacterOverlay(QWidget):
         y = max(avail.top() - 10, min(pt.y(), avail.bottom() - self.height() + 10))
         return QPoint(x, y)
 
+    def _sync_timer_cadence(self) -> None:
+        if not self.isVisible():
+            self._anim_timer.stop()
+            self._frame_timer.stop()
+            return
+        # Lower FPS in idle/dnd saves significant CPU & battery on laptops / MacBooks
+        interval = 75 if self._state in ("idle", "dnd") else 35
+        if self._anim_timer.interval() != interval:
+            self._anim_timer.setInterval(interval)
+        if not self._anim_timer.isActive():
+            self._anim_timer.start()
+
     def set_state(self, state: CharacterState) -> None:
         self._state = state
         self._state_started = time.monotonic()
         if state == "happy":
             self._happy_until = self._state_started + 0.9
+        self._sync_timer_cadence()
         self.update()
 
     def set_dnd(self, enabled: bool) -> None:
@@ -249,15 +275,27 @@ class CharacterOverlay(QWidget):
         if self._state == "idle":
             self._state = "happy"
             self._state_started = time.monotonic()
+            self._sync_timer_cadence()
         self.update()
 
     def character_anchor_rect(self) -> QRect:
-        """Return screen-space rect of the character sprite for smart bubble docking."""
         top_left = self.mapToGlobal(QPoint(0, 0))
         return QRect(top_left, self.size())
 
+    def showEvent(self, event) -> None:  # type: ignore[override]
+        super().showEvent(event)
+        configure_macos_overlay_window(self)
+        self._sync_timer_cadence()
+        self._schedule_next_frame()
+
+    def hideEvent(self, event) -> None:  # type: ignore[override]
+        # Stop timers completely while hidden -> 0% CPU usage
+        self._anim_timer.stop()
+        self._frame_timer.stop()
+        super().hideEvent(event)
+
     def _schedule_next_frame(self) -> None:
-        if len(self._pixmaps) <= 1:
+        if not self.isVisible() or len(self._pixmaps) <= 1:
             self._frame_timer.stop()
             return
         dur = self._durations_ms[self._frame_index % len(self._durations_ms)]
@@ -277,13 +315,13 @@ class CharacterOverlay(QWidget):
         now = time.monotonic()
         if self._state == "happy" and now >= self._happy_until:
             self._state = "dnd" if self._is_dnd else "idle"
+            self._sync_timer_cadence()
         self.update()
 
     def paintEvent(self, event) -> None:  # type: ignore[override]
         if not self._pixmaps:
             return
         painter = QPainter(self)
-        # Pixel-art rendering MUST disable smooth interpolation
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform, False)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
@@ -292,10 +330,8 @@ class CharacterOverlay(QWidget):
         base_x = (self.width() - draw_sz.width()) / 2.0
         base_y = float(self._top_pad)
 
-        # Compute state-driven pixel-friendly motion offsets
         offset_x = 0.0
         offset_y = 0.0
-        scale_y = 1.0
 
         if self._state == "idle":
             offset_y = math.sin(now * 2.6) * 2.5
@@ -310,7 +346,7 @@ class CharacterOverlay(QWidget):
         elif self._state == "dnd":
             offset_y = math.sin(now * 1.2) * 1.2
 
-        # Soft ground shadow beneath character
+        # Soft ground shadow
         shadow_w = draw_sz.width() * (0.68 if offset_y >= -2 else 0.54)
         shadow_h = max(8.0, draw_sz.height() * 0.11)
         shadow_x = (self.width() - shadow_w) / 2.0
@@ -319,14 +355,13 @@ class CharacterOverlay(QWidget):
         painter.setBrush(QColor(10, 12, 22, 75))
         painter.drawEllipse(int(shadow_x), int(shadow_y), int(shadow_w), int(shadow_h))
 
-        # Draw crisp nearest-neighbor pixel sprite
+        # Crisp nearest-neighbor sprite
         pm = self._pixmaps[self._frame_index % len(self._pixmaps)]
-        target_h = int(round(draw_sz.height() * scale_y))
         target_rect = QRect(
             int(round(base_x + offset_x)),
-            int(round(base_y + offset_y + (draw_sz.height() - target_h))),
+            int(round(base_y + offset_y)),
             draw_sz.width(),
-            target_h,
+            draw_sz.height(),
         )
         painter.save()
         if self._state == "dnd":
@@ -335,7 +370,6 @@ class CharacterOverlay(QWidget):
         painter.drawPixmap(target_rect, pm)
         painter.restore()
 
-        # Draw charming pixel state badges above head
         self._paint_state_indicator(painter, now, target_rect)
 
     def _paint_state_indicator(
@@ -345,7 +379,6 @@ class CharacterOverlay(QWidget):
         top_y = sprite_rect.top() - 8
 
         if self._state == "thinking":
-            # Floating dark pill with 3 bouncing pixel dots
             pill_w, pill_h = 44, 18
             pill_rect = QRect(cx - pill_w // 2, max(2, top_y - pill_h), pill_w, pill_h)
             painter.setPen(QPen(QColor("#818CF8"), 1.2))
@@ -353,7 +386,7 @@ class CharacterOverlay(QWidget):
             painter.drawRoundedRect(pill_rect, 9, 9)
             painter.setPen(Qt.PenStyle.NoPen)
             for idx in range(3):
-                phase = (now * 5.0 - idx * 0.7)
+                phase = now * 5.0 - idx * 0.7
                 dy = -abs(math.sin(phase)) * 3.5
                 dot_x = pill_rect.left() + 10 + idx * 10
                 dot_y = int(pill_rect.center().y() + dy) - 2
@@ -361,7 +394,6 @@ class CharacterOverlay(QWidget):
                 painter.drawRect(dot_x, dot_y, 4, 4)
 
         elif self._state == "talking":
-            # Crisp mint chat indicator
             pill_w, pill_h = 26, 16
             pill_rect = QRect(
                 sprite_rect.right() - 18, max(2, top_y - 10), pill_w, pill_h
@@ -378,7 +410,6 @@ class CharacterOverlay(QWidget):
                 painter.drawRect(bx, by, 3, bar_h)
 
         elif self._state == "happy":
-            # Pixel sparkle / heart burst
             elapsed = max(0.0, now - self._state_started)
             alpha = int(max(0.0, min(255.0, (1.0 - elapsed * 1.1) * 255)))
             painter.setPen(Qt.PenStyle.NoPen)
@@ -394,7 +425,7 @@ class CharacterOverlay(QWidget):
                 painter.drawRect(sx, sy - 2, 4, 4)
 
         elif self._state == "dnd":
-            font = QFont("Consolas", 10, QFont.Weight.Bold)
+            font = QFont("Menlo" if self.font().family().startswith("SF") else "Consolas", 10, QFont.Weight.Bold)
             painter.setFont(font)
             drift = int(math.sin(now * 2.0) * 3)
             painter.setPen(QColor(148, 163, 184, 210))
@@ -445,7 +476,7 @@ class CharacterOverlay(QWidget):
         super().mouseReleaseEvent(event)
 
     def wheelEvent(self, event: QWheelEvent) -> None:  # type: ignore[override]
-        if event.modifiers() & Qt.KeyboardModifier.ControlModifier:
+        if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.MetaModifier):
             step = 0.15 if event.angleDelta().y() > 0 else -0.15
             new_scale = round(max(0.5, min(3.0, self._settings.scale + step)), 2)
             if new_scale != self._settings.scale:
@@ -463,6 +494,9 @@ class CharacterOverlay(QWidget):
 
         act_ocr = menu.addAction("📷 Выделить область (OCR)")
         act_ocr.triggered.connect(self.ocr_requested.emit)
+
+        act_quiz = menu.addAction("🎯 Вопрос по открытому окну")
+        act_quiz.triggered.connect(self.screen_quiz_requested.emit)
 
         act_input = menu.addAction("⌨ Ввести фразу вручную…")
         act_input.triggered.connect(self.input_requested.emit)

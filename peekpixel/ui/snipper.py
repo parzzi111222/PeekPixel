@@ -1,13 +1,25 @@
-"""On-demand multi-monitor screen region snipper for local OCR capture."""
+"""On-demand multi-monitor screen region snipper for local OCR (frees screenshot RAM immediately)."""
 
 from __future__ import annotations
 
-from PIL import Image, ImageGrab
-from PySide6.QtCore import QPoint, QRect, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen
+from PySide6.QtCore import QBuffer, QIODevice, QPoint, QRect, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QKeyEvent, QMouseEvent, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import QApplication, QWidget
 
-from peekpixel.ui.theme import pil_to_qpixmap
+from peekpixel.platform_utils import IS_WINDOWS
+
+
+def _qpixmap_to_pil(pixmap: QPixmap):
+    """Convert only the cropped small QPixmap snippet to PIL Image lazily."""
+    import io
+    from PIL import Image
+
+    buf = QBuffer()
+    buf.open(QIODevice.OpenModeFlag.WriteOnly)
+    pixmap.save(buf, "PNG")
+    data = bytes(buf.data())
+    buf.close()
+    return Image.open(io.BytesIO(data)).convert("RGB")
 
 
 class RegionSnipper(QWidget):
@@ -18,9 +30,7 @@ class RegionSnipper(QWidget):
 
     def __init__(self) -> None:
         super().__init__()
-        self._screenshot: Image.Image | None = None
-        self._pixmap = None
-        self._virtual_rect = QRect()
+        self._pixmap: QPixmap | None = None
         self._start_pt: QPoint | None = None
         self._end_pt: QPoint | None = None
         self._selecting = False
@@ -43,14 +53,27 @@ class RegionSnipper(QWidget):
         vrect = QRect()
         for scr in screens:
             vrect = vrect.united(scr.geometry())
-        self._virtual_rect = vrect
 
-        try:
-            self._screenshot = ImageGrab.grab(all_screens=True)
-        except Exception:
-            self._screenshot = ImageGrab.grab()
+        # On Windows use Pillow ImageGrab(all_screens=True) for crisp multi-DPI; on macOS use Qt native grabWindow
+        if IS_WINDOWS:
+            try:
+                from PIL import ImageGrab
+                from peekpixel.ui.theme import pil_to_qpixmap
 
-        self._pixmap = pil_to_qpixmap(self._screenshot)
+                shot = ImageGrab.grab(all_screens=True)
+                self._pixmap = pil_to_qpixmap(shot)
+                del shot
+            except Exception:
+                self._pixmap = QApplication.primaryScreen().grabWindow(0)
+        else:
+            primary = QApplication.primaryScreen()
+            if primary:
+                vrect = primary.geometry()
+                self._pixmap = primary.grabWindow(0)
+            else:
+                self.cancelled.emit()
+                return
+
         self._start_pt = None
         self._end_pt = None
         self._selecting = False
@@ -59,6 +82,10 @@ class RegionSnipper(QWidget):
         self.show()
         self.raise_()
         self.activateWindow()
+
+    def _release_buffers(self) -> None:
+        """Immediately release large fullscreen pixmap from RAM."""
+        self._pixmap = None
 
     def _current_selection(self) -> QRect:
         if self._start_pt is None or self._end_pt is None:
@@ -70,10 +97,8 @@ class RegionSnipper(QWidget):
         if self._pixmap is not None:
             painter.drawPixmap(self.rect(), self._pixmap)
 
-        # Dim background
         painter.fillRect(self.rect(), QColor(10, 12, 22, 130))
 
-        # Helper banner at top center
         banner_w, banner_h = 370, 34
         banner = QRect((self.width() - banner_w) // 2, 18, banner_w, banner_h)
         painter.setPen(QPen(QColor("#818CF8"), 1.2))
@@ -89,7 +114,6 @@ class RegionSnipper(QWidget):
 
         sel = self._current_selection()
         if sel.width() > 3 and sel.height() > 3 and self._pixmap is not None:
-            # Show crisp bright cutout inside selection
             sx = self._pixmap.width() / max(1, self.width())
             sy = self._pixmap.height() / max(1, self.height())
             src_rect = QRect(
@@ -99,12 +123,10 @@ class RegionSnipper(QWidget):
                 int(sel.height() * sy),
             )
             painter.drawPixmap(sel, self._pixmap, src_rect)
-
             painter.setPen(QPen(QColor("#818CF8"), 2))
             painter.setBrush(Qt.BrushStyle.NoBrush)
             painter.drawRect(sel)
 
-            # Dimension badge
             badge_txt = f"{sel.width()} × {sel.height()} px"
             badge_rect = QRect(sel.left(), max(4, sel.top() - 24), 96, 20)
             painter.setPen(Qt.PenStyle.NoPen)
@@ -122,6 +144,7 @@ class RegionSnipper(QWidget):
             self.update()
         elif event.button() == Qt.MouseButton.RightButton:
             self.hide()
+            self._release_buffers()
             self.cancelled.emit()
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:  # type: ignore[override]
@@ -136,25 +159,29 @@ class RegionSnipper(QWidget):
             sel = self._current_selection()
             self.hide()
 
-            if sel.width() < 8 or sel.height() < 8 or self._screenshot is None:
+            if sel.width() < 8 or sel.height() < 8 or self._pixmap is None:
+                self._release_buffers()
                 self.cancelled.emit()
                 return
 
-            # Map widget coords cleanly to physical screenshot pixels (handles Windows DPI scaling!)
-            sx = self._screenshot.width / max(1, self.width())
-            sy = self._screenshot.height / max(1, self.height())
-            box = (
+            sx = self._pixmap.width() / max(1, self.width())
+            sy = self._pixmap.height() / max(1, self.height())
+            crop_rect = QRect(
                 max(0, int(round(sel.left() * sx))),
                 max(0, int(round(sel.top() * sy))),
-                min(self._screenshot.width, int(round(sel.right() * sx))),
-                min(self._screenshot.height, int(round(sel.bottom() * sy))),
+                max(1, int(round(sel.width() * sx))),
+                max(1, int(round(sel.height() * sy))),
             )
-            cropped = self._screenshot.crop(box)
-            self.region_captured.emit(cropped)
+            cropped_pm = self._pixmap.copy(crop_rect)
+            self._release_buffers()
+            pil_img = _qpixmap_to_pil(cropped_pm)
+            del cropped_pm
+            self.region_captured.emit(pil_img)
 
     def keyPressEvent(self, event: QKeyEvent) -> None:  # type: ignore[override]
         if event.key() == Qt.Key.Key_Escape:
             self.hide()
+            self._release_buffers()
             self.cancelled.emit()
             return
         super().keyPressEvent(event)

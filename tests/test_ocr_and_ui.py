@@ -10,7 +10,7 @@ from peekpixel.app import PeekPixelApp
 from peekpixel.capture import run_ocr_on_image
 from peekpixel.config import CaptureSettings
 from peekpixel.database import ExampleSentence
-from peekpixel.llm import ExplanationResult
+from peekpixel.llm import ExplanationResult, ScreenQuiz
 
 
 def test_local_ocr_recognizes_dark_subtitle_image() -> None:
@@ -99,15 +99,34 @@ def test_full_app_overlay_bubble_pixelizer_and_vocab_ui(qtbot, tmp_path: Path) -
     assert Path(controller.config.character.source_path).exists()
     assert controller.config_mgr.config_path.exists()
 
-    # 5. Verify review mode opens smoothly in SpeechBubble
+    # 5. Verify Screen Context Quiz bubble & auto-save into SRS
+    quiz = ScreenQuiz(
+        question="Как по-английски «сводная таблица»?",
+        phrase="pivot table",
+        translation="сводная таблица",
+        correct_option="pivot table",
+        options=["pivot table", "summary sheet", "data sheet"],
+        explanation="Используется в Excel и Google Sheets для анализа данных.",
+        cefr_level="B2",
+        source_app="EXCEL.EXE",
+        context_title="Q4 Report.xlsx",
+    )
+    controller._on_screen_quiz_ready(quiz, proactive=False)
+    qtbot.wait(40)
+    assert controller.bubble.isVisible()
+    controller._on_screen_quiz_answered(quiz, True)
+    assert controller.db.get_by_phrase("pivot table") is not None
+
+    # 6. Verify review mode opens smoothly in SpeechBubble
     controller.trigger_review(manual=True)
     qtbot.wait(40)
     assert controller.bubble.isVisible()
 
     # Clean teardown
-    controller._fs_timer.stop()
-    controller._srs_timer.stop()
+    controller._watchdog_timer.stop()
     controller.bubble.close()
     controller.overlay.close()
-    controller.settings_win.close()
-    controller.vocab_win.close()
+    if controller._settings_win is not None:
+        controller._settings_win.close()
+    if controller._vocab_win is not None:
+        controller._vocab_win.close()

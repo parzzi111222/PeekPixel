@@ -11,25 +11,25 @@ from peekpixel.database import ExampleSentence, VocabEntry, VocabularyDB, comput
 def test_sm2_progression_and_lapse() -> None:
     t0 = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
 
-    # First good review -> 1 day
+    # First good review -> 2 days ("через 2 дня")
     u1 = compute_sm2_update(
         quality=4, repetitions=0, interval_days=0.0, ease_factor=2.5, lapses=0, now=t0
     )
     assert u1["repetitions"] == 1
-    assert u1["interval_days"] == 1.0
+    assert u1["interval_days"] == 2.0
     assert u1["mastery_status"] == "learning"
 
-    # Second good review -> 4 days
+    # Second good review -> 7 days ("через неделю")
     u2 = compute_sm2_update(
         quality=4,
         repetitions=u1["repetitions"],
         interval_days=u1["interval_days"],
         ease_factor=u1["ease_factor"],
         lapses=u1["lapses"],
-        now=t0 + timedelta(days=1),
+        now=t0 + timedelta(days=2),
     )
     assert u2["repetitions"] == 2
-    assert u2["interval_days"] == 4.0
+    assert u2["interval_days"] == 7.0
     assert u2["mastery_status"] == "review"
 
     # Again (quality=1) resets repetitions and increments lapses

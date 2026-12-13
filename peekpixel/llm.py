@@ -1,16 +1,20 @@
-"""Gemini API client for contextual English phrase analysis."""
+"""Gemini API client for contextual English explanations and non-intrusive Screen Context Quizzes.
+
+`httpx` is imported lazily so idle background RAM stays minimal until the first API call.
+"""
 
 from __future__ import annotations
 
 import json
 import re
 from dataclasses import dataclass, field
-from typing import Any
-
-import httpx
+from typing import TYPE_CHECKING, Any
 
 from peekpixel.config import AISettings
 from peekpixel.database import ExampleSentence, VocabEntry
+
+if TYPE_CHECKING:
+    import httpx
 
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 
@@ -55,6 +59,31 @@ class ExplanationResult:
         )
 
 
+@dataclass
+class ScreenQuiz:
+    """Short PeekO-style quiz generated during a pause from the open window's context."""
+
+    question: str
+    phrase: str
+    translation: str
+    correct_option: str
+    options: list[str] = field(default_factory=list)
+    explanation: str = ""
+    cefr_level: str = "B1"
+    source_app: str = ""
+    context_title: str = ""
+
+    def to_vocab_entry(self) -> VocabEntry:
+        return VocabEntry(
+            phrase=self.phrase,
+            translation=self.translation,
+            cefr_level=self.cefr_level,
+            context_sentence=self.context_title,
+            explanation=self.explanation,
+            source_app=self.source_app,
+        )
+
+
 class GeminiError(RuntimeError):
     """User-friendly Gemini API error."""
 
@@ -62,7 +91,7 @@ class GeminiError(RuntimeError):
 def build_system_prompt(settings: AISettings) -> str:
     base_prompt = (
         "You are PeekPixel, a friendly, concise, high-precision English learning companion "
-        "living on the user's Windows desktop.\n"
+        "living on the user's desktop.\n"
         f"- Target learner English level (CEFR): {settings.english_level}.\n"
         f"- Explanation & translation language: {settings.native_language}.\n"
         f"- IMPORTANT: Write 'translation', 'context_explanation', 'nuances', and 'examples[].ru' STRICTLY in {settings.native_language}!\n"
@@ -107,6 +136,51 @@ def build_user_prompt(
     return "\n".join(parts)
 
 
+def build_screen_quiz_system_prompt(settings: AISettings) -> str:
+    return (
+        "You are PeekPixel, a subtle, non-intrusive English learning companion.\n"
+        f"- Learner CEFR level: {settings.english_level}.\n"
+        f"- Learner native language: {settings.native_language}.\n"
+        "- Based on what the user currently has open (app/window title and optional text snippet), "
+        "create ONE short, super-practical multiple-choice question to teach a useful English word, "
+        "term, collocation, or phrase directly relevant to their current task.\n"
+        f"- Example style (in {settings.native_language}): "
+        "«Как по-английски «сводная таблица»?» with options [\"pivot table\", \"summary sheet\", \"cross grid\"].\n"
+        "- Rules:\n"
+        "  1. Keep 'question' under 75 characters, friendly and natural.\n"
+        "  2. Provide 3 short, plausible options (1 exact correct answer + 2 realistic distractors).\n"
+        "  3. Avoid words from the 'Already known/asked' list.\n"
+        f"  4. Write 'question', 'translation', and 'explanation' STRICTLY in {settings.native_language}.\n"
+        "- Respond ONLY with a valid JSON object matching this exact schema:\n"
+        "{\n"
+        f'  "question": "Short question in {settings.native_language}",\n'
+        '  "phrase": "The English word/phrase being taught",\n'
+        f'  "translation": "Concise translation in {settings.native_language}",\n'
+        '  "correct_option": "Exact text of the right option (must be inside options)",\n'
+        '  "options": ["option 1", "option 2", "option 3"],\n'
+        f'  "explanation": "1 concise sentence in {settings.native_language} explaining why",\n'
+        '  "cefr_level": "A1|A2|B1|B2|C1|C2"\n'
+        "}"
+    )
+
+
+def _extract_json_object(raw_text: str) -> dict[str, Any] | None:
+    cleaned = raw_text.strip()
+    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
+    if fence_match:
+        cleaned = fence_match.group(1)
+    else:
+        brace_start = cleaned.find("{")
+        brace_end = cleaned.rfind("}")
+        if brace_start != -1 and brace_end > brace_start:
+            cleaned = cleaned[brace_start : brace_end + 1]
+    try:
+        parsed = json.loads(cleaned)
+        return parsed if isinstance(parsed, dict) else None
+    except json.JSONDecodeError:
+        return None
+
+
 def parse_explanation_json(
     raw_text: str,
     *,
@@ -116,20 +190,8 @@ def parse_explanation_json(
     default_level: str = "B1",
 ) -> ExplanationResult:
     """Parse structured JSON response from Gemini with resilient fallback."""
-    cleaned = raw_text.strip()
-    # Strip optional markdown code fences
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", cleaned, re.DOTALL)
-    if fence_match:
-        cleaned = fence_match.group(1)
-    else:
-        brace_start = cleaned.find("{")
-        brace_end = cleaned.rfind("}")
-        if brace_start != -1 and brace_end > brace_start:
-            cleaned = cleaned[brace_start : brace_end + 1]
-
-    try:
-        data: dict[str, Any] = json.loads(cleaned)
-    except json.JSONDecodeError:
+    data = _extract_json_object(raw_text)
+    if data is None:
         return ExplanationResult(
             phrase=original_phrase.strip(),
             translation="",
@@ -170,6 +232,45 @@ def parse_explanation_json(
     )
 
 
+def parse_screen_quiz_json(
+    raw_text: str,
+    *,
+    source_app: str = "",
+    context_title: str = "",
+    default_level: str = "B1",
+) -> ScreenQuiz | None:
+    """Parse Gemini response into a validated ScreenQuiz."""
+    data = _extract_json_object(raw_text)
+    if not data:
+        return None
+    question = str(data.get("question") or "").strip()
+    phrase = str(data.get("phrase") or "").strip()
+    translation = str(data.get("translation") or "").strip()
+    correct = str(data.get("correct_option") or phrase).strip()
+    raw_opts = data.get("options") or []
+    options = [str(o).strip() for o in raw_opts if str(o).strip()][:4]
+    if correct and correct not in options:
+        options = [correct] + options[:2]
+    if not question or not phrase or len(options) < 2:
+        return None
+
+    cefr = str(data.get("cefr_level") or default_level).strip().upper()
+    if cefr not in {"A1", "A2", "B1", "B2", "C1", "C2"}:
+        cefr = default_level
+
+    return ScreenQuiz(
+        question=question,
+        phrase=phrase,
+        translation=translation,
+        correct_option=correct,
+        options=options,
+        explanation=str(data.get("explanation") or "").strip(),
+        cefr_level=cefr,
+        source_app=source_app,
+        context_title=context_title,
+    )
+
+
 def normalize_proxy_url(raw: str) -> str | None:
     """Normalize user-entered HTTP/HTTPS/SOCKS5 proxy string."""
     val = (raw or "").strip()
@@ -180,11 +281,15 @@ def normalize_proxy_url(raw: str) -> str | None:
     return val
 
 
-def format_gemini_http_error(resp: httpx.Response, model: str) -> str:
+def format_gemini_http_error(resp: "httpx.Response", model: str) -> str:
     """Turn raw Gemini / Google frontend HTTP errors into clear user-friendly messages."""
     content_type = (resp.headers.get("content-type") or "").lower()
     body_text = resp.text or ""
-    is_html = "text/html" in content_type or "<html" in body_text[:300].lower() or "<!doctype" in body_text[:120].lower()
+    is_html = (
+        "text/html" in content_type
+        or "<html" in body_text[:300].lower()
+        or "<!doctype" in body_text[:120].lower()
+    )
 
     if resp.status_code == 403 and is_html:
         return (
@@ -227,11 +332,63 @@ class GeminiClient:
     def update_settings(self, settings: AISettings) -> None:
         self.settings = settings
 
-    def _build_http_client(self, timeout: float) -> httpx.Client:
+    def _build_http_client(self, timeout: float) -> "httpx.Client":
+        import httpx
+
         proxy = normalize_proxy_url(self.settings.proxy_url)
         if proxy:
             return httpx.Client(proxy=proxy, timeout=timeout, trust_env=False)
         return httpx.Client(timeout=timeout)
+
+    def _post_generate(self, payload: dict[str, Any], timeout: float) -> str:
+        import httpx
+
+        api_key = self.settings.api_key.strip()
+        if not api_key:
+            raise GeminiError(
+                "Не указан Gemini API ключ. Откройте Настройки → ИИ и обучение "
+                "и вставьте ваш API-ключ из Google AI Studio."
+            )
+
+        model = (self.settings.model or "gemini-3.5-flash-lite").strip()
+        url = f"{GEMINI_API_BASE}/{model}:generateContent"
+
+        try:
+            with self._build_http_client(timeout) as client:
+                resp = client.post(
+                    url,
+                    params={"key": api_key},
+                    json=payload,
+                    headers={"Content-Type": "application/json"},
+                )
+        except httpx.ProxyError as exc:
+            raise GeminiError(
+                f"Ошибка подключения через прокси: проверьте адрес, порт и логин/пароль. ({exc})"
+            ) from exc
+        except httpx.TimeoutException as exc:
+            raise GeminiError(
+                f"Превышено время ожидания ответа Gemini ({int(timeout)}с)."
+            ) from exc
+        except httpx.HTTPError as exc:
+            raise GeminiError(f"Ошибка сети при подключении к Gemini API: {exc}") from exc
+
+        if resp.status_code != 200:
+            raise GeminiError(format_gemini_http_error(resp, model))
+
+        data = resp.json()
+        candidates = data.get("candidates") or []
+        if not candidates:
+            raise GeminiError("Gemini не вернул ответ (пустой список кандидатов).")
+
+        parts = candidates[0].get("content", {}).get("parts", [])
+        text = "".join(
+            str(p.get("text", ""))
+            for p in parts
+            if isinstance(p, dict) and not p.get("thought")
+        ).strip()
+        if not text:
+            raise GeminiError("Gemini вернул пустой текст ответа.")
+        return text
 
     def explain(
         self,
@@ -242,15 +399,6 @@ class GeminiClient:
         source_app: str = "",
         follow_up: str = "",
     ) -> ExplanationResult:
-        api_key = self.settings.api_key.strip()
-        if not api_key:
-            raise GeminiError(
-                "Не указан Gemini API ключ. Откройте Настройки → ИИ и обучение "
-                "и вставьте ваш API-ключ из Google AI Studio."
-            )
-
-        model = (self.settings.model or "gemini-3.5-flash-lite").strip()
-        url = f"{GEMINI_API_BASE}/{model}:generateContent"
         payload = {
             "system_instruction": {
                 "parts": [{"text": build_system_prompt(self.settings)}]
@@ -275,48 +423,48 @@ class GeminiClient:
                 "responseMimeType": "application/json",
             },
         }
-
-        try:
-            with self._build_http_client(float(self.settings.timeout_seconds)) as client:
-                resp = client.post(
-                    url,
-                    params={"key": api_key},
-                    json=payload,
-                    headers={"Content-Type": "application/json"},
-                )
-        except httpx.ProxyError as exc:
-            raise GeminiError(
-                f"Ошибка подключения через прокси: проверьте адрес, порт и логин/пароль. ({exc})"
-            ) from exc
-        except httpx.TimeoutException as exc:
-            raise GeminiError(
-                f"Превышено время ожидания ответа Gemini ({self.settings.timeout_seconds}с)."
-            ) from exc
-        except httpx.HTTPError as exc:
-            raise GeminiError(f"Ошибка сети при подключении к Gemini API: {exc}") from exc
-
-        if resp.status_code != 200:
-            raise GeminiError(format_gemini_http_error(resp, model))
-
-        data = resp.json()
-        candidates = data.get("candidates") or []
-        if not candidates:
-            raise GeminiError("Gemini не вернул ответ (пустой список кандидатов).")
-
-        parts = candidates[0].get("content", {}).get("parts", [])
-        text = "".join(
-            str(p.get("text", ""))
-            for p in parts
-            if isinstance(p, dict) and not p.get("thought")
-        ).strip()
-        if not text:
-            raise GeminiError("Gemini вернул пустой текст ответа.")
-
+        text = self._post_generate(payload, timeout=float(self.settings.timeout_seconds))
         return parse_explanation_json(
             text,
             original_phrase=phrase,
             context_sentence=context_sentence,
             source_app=source_app,
+            default_level=self.settings.english_level,
+        )
+
+    def generate_screen_quiz(
+        self,
+        *,
+        window_title: str,
+        process_name: str = "",
+        context_snippet: str = "",
+        avoid_phrases: list[str] | None = None,
+    ) -> ScreenQuiz | None:
+        """Generate a short non-intrusive quiz question from the user's open window context."""
+        user_lines = [
+            f"Open application: {process_name or 'Desktop app'}",
+            f"Window title: {window_title}",
+        ]
+        if context_snippet.strip():
+            user_lines.append(f"Visible text excerpt:\n{context_snippet.strip()[:600]}")
+        if avoid_phrases:
+            user_lines.append("Already known/asked (do NOT repeat): " + ", ".join(avoid_phrases[:20]))
+
+        payload = {
+            "system_instruction": {
+                "parts": [{"text": build_screen_quiz_system_prompt(self.settings)}]
+            },
+            "contents": [{"role": "user", "parts": [{"text": "\n".join(user_lines)}]}],
+            "generationConfig": {
+                "temperature": 0.55,
+                "responseMimeType": "application/json",
+            },
+        }
+        text = self._post_generate(payload, timeout=float(self.settings.timeout_seconds))
+        return parse_screen_quiz_json(
+            text,
+            source_app=process_name,
+            context_title=window_title,
             default_level=self.settings.english_level,
         )
 
@@ -361,6 +509,8 @@ class GeminiClient:
 
     def test_connection(self) -> tuple[bool, str]:
         """Verify API key, optional proxy, and selected model with a minimal ping request."""
+        import httpx
+
         api_key = self.settings.api_key.strip()
         if not api_key:
             return False, "Введите Gemini API ключ."

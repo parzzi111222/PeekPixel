@@ -1,19 +1,16 @@
-"""Modern minimalist dark/light QSS design system and image conversion helpers."""
+"""Modern minimalist dark/light QSS design system and zero-bloat icon/image helpers."""
 
 from __future__ import annotations
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
-from PIL import Image
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QIcon, QImage, QPixmap
 
-from peekpixel.pixelizer import build_preset_animation
 
-
-def pil_to_qpixmap(img: Image.Image) -> QPixmap:
-    """Convert a PIL RGBA image to QPixmap losslessly."""
+def pil_to_qpixmap(img) -> QPixmap:
+    """Convert a PIL RGBA image to QPixmap losslessly (no top-level PIL import)."""
     rgba = img.convert("RGBA")
     data = rgba.tobytes("raw", "RGBA")
     qimg = QImage(
@@ -26,24 +23,30 @@ def pil_to_qpixmap(img: Image.Image) -> QPixmap:
     return QPixmap.fromImage(qimg.copy())
 
 
-def _find_bundled_ico() -> Path | None:
-    candidates: list[Path] = []
+def _find_bundled_icon_file() -> Path | None:
+    bases: list[Path] = []
     if getattr(sys, "_MEIPASS", None):
-        candidates.append(Path(sys._MEIPASS) / "assets" / "peekpixel.ico")  # type: ignore[attr-defined]
-    candidates.append(Path(__file__).resolve().parents[2] / "assets" / "peekpixel.ico")
-    for c in candidates:
-        if c.is_file():
-            return c
+        bases.append(Path(sys._MEIPASS) / "assets")  # type: ignore[attr-defined]
+    bases.append(Path(__file__).resolve().parents[2] / "assets")
+    names = ("peekpixel.icns", "peekpixel.ico", "peekpixel.png") if sys.platform == "darwin" else ("peekpixel.ico", "peekpixel.png")
+    for base in bases:
+        for name in names:
+            p = base / name
+            if p.is_file():
+                return p
     return None
 
 
 def build_app_icon(preset_id: str = "cat_wizard") -> QIcon:
-    """Load the high-contrast bundled .ico (or render fallback from mascot sprite)."""
-    ico_path = _find_bundled_ico()
-    if ico_path is not None:
-        icon = QIcon(str(ico_path))
+    """Load the high-contrast bundled icon without importing Pillow/numpy."""
+    icon_file = _find_bundled_icon_file()
+    if icon_file is not None:
+        icon = QIcon(str(icon_file))
         if not icon.isNull():
             return icon
+
+    # Rare fallback when running without assets/
+    from peekpixel.pixelizer import build_preset_animation
 
     anim = build_preset_animation(preset_id)
     base_pm = pil_to_qpixmap(anim.frames[0])
@@ -109,9 +112,14 @@ def get_theme_palette(theme: str = "dark") -> dict[str, str]:
 
 def build_stylesheet(theme: str = "dark") -> str:
     p = get_theme_palette(theme)
+    font_family = (
+        '"SF Pro Text", "Helvetica Neue", sans-serif'
+        if sys.platform == "darwin"
+        else '"Segoe UI", "Inter", sans-serif'
+    )
     return f"""
 QWidget {{
-    font-family: "Segoe UI", "Inter", sans-serif;
+    font-family: {font_family};
     font-size: 13px;
     color: {p['text']};
 }}

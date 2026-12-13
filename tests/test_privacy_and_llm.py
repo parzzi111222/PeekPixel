@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from peekpixel.config import AISettings, PrivacySettings
-from peekpixel.hotkeys import MOD_CONTROL, MOD_SHIFT, parse_hotkey
+from peekpixel.hotkeys import MOD_CONTROL, MOD_SHIFT, parse_hotkey, parse_macos_hotkey
 from peekpixel.llm import (
     build_system_prompt,
     format_gemini_http_error,
     normalize_proxy_url,
     parse_explanation_json,
+    parse_screen_quiz_json,
 )
 from peekpixel.privacy import PrivacyGuard, WindowContext
 
@@ -123,4 +124,27 @@ def test_proxy_normalization_and_403_html_error_message() -> None:
     msg = format_gemini_http_error(fake_resp, "gemini-3.5-flash-lite")
     assert "заблокирован" in msg.lower()
     assert "прокси" in msg.lower()
+
+
+def test_screen_quiz_parser_and_macos_hotkeys() -> None:
+    raw = """{
+      "question": "Как по-английски «сводная таблица»?",
+      "phrase": "pivot table",
+      "translation": "сводная таблица",
+      "correct_option": "pivot table",
+      "options": ["pivot table", "summary sheet", "cross grid"],
+      "explanation": "Стандартный термин в Excel и Google Sheets для сводных таблиц.",
+      "cefr_level": "B2"
+    }"""
+    quiz = parse_screen_quiz_json(raw, source_app="EXCEL.EXE", context_title="Sales.xlsx")
+    assert quiz is not None
+    assert quiz.phrase == "pivot table"
+    assert quiz.correct_option == "pivot table"
+    assert len(quiz.options) == 3
+
+    mac = parse_macos_hotkey("Cmd+Shift+E")
+    assert mac is not None
+    assert mac[1] == 0x0E
+    assert parse_macos_hotkey("BadCombo") is None
+
 

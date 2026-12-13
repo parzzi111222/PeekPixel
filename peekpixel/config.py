@@ -1,4 +1,4 @@
-"""Application configuration and persistent local storage paths."""
+"""Application configuration and persistent local storage paths (Windows + macOS)."""
 
 from __future__ import annotations
 
@@ -9,32 +9,49 @@ from typing import Literal
 
 from pydantic import BaseModel, Field
 
+from peekpixel.platform_utils import default_hotkeys, get_platform_data_dir
+
 DEFAULT_EXCLUDED_PROCESSES: list[str] = [
-    # Messengers
+    # Messengers (Windows & macOS)
     "telegram.exe",
+    "telegram",
     "discord.exe",
+    "discord",
     "whatsapp.exe",
     "whatsapp.root.exe",
+    "whatsapp",
     "signal.exe",
+    "signal",
     "viber.exe",
+    "viber",
     "skype.exe",
     "slack.exe",
+    "slack",
     "teams.exe",
     "ms-teams.exe",
+    "microsoft teams",
+    "messages",
     "element.exe",
     # Password managers & authenticators
     "1password.exe",
+    "1password",
     "keepass.exe",
     "keepassxc.exe",
+    "keepassxc",
     "bitwarden.exe",
+    "bitwarden",
     "lastpass.exe",
     "dashlane.exe",
     "enpass.exe",
     "protonpass.exe",
     "roboform.exe",
+    "keychain access",
+    "passwords",
     # Crypto wallets / banking desktop clients
     "ledger live.exe",
+    "ledger live",
     "exodus.exe",
+    "exodus",
     "electrum.exe",
     "metamask.exe",
 ]
@@ -86,6 +103,7 @@ DEFAULT_EXCLUDED_TITLE_KEYWORDS: list[str] = [
     "инкогнито",
     "inprivate",
     "private browsing",
+    "частный доступ",
     "telegram web",
     "web.telegram",
     "whatsapp web",
@@ -95,18 +113,10 @@ DEFAULT_EXCLUDED_TITLE_KEYWORDS: list[str] = [
 
 def get_data_dir() -> Path:
     """Return local application data directory (outside git repo)."""
-    override = os.environ.get("PEEKPIXEL_DATA_DIR")
-    if override:
-        base = Path(override)
-    else:
-        local_app_data = os.environ.get("LOCALAPPDATA")
-        if local_app_data:
-            base = Path(local_app_data) / "PeekPixel"
-        else:
-            base = Path.home() / ".peekpixel"
-    base.mkdir(parents=True, exist_ok=True)
-    (base / "sprites").mkdir(parents=True, exist_ok=True)
-    return base
+    return get_platform_data_dir()
+
+
+_HK_EXPLAIN, _HK_OCR, _HK_HIDE = default_hotkeys()
 
 
 class PixelizerSettings(BaseModel):
@@ -158,10 +168,10 @@ class AISettings(BaseModel):
 
 
 class CaptureSettings(BaseModel):
-    hotkey_explain: str = "Ctrl+Shift+E"
-    hotkey_ocr: str = "Ctrl+Shift+S"
-    hotkey_toggle_hide: str = "Ctrl+Shift+H"
-    ocr_engine: Literal["auto", "tesseract", "winrt"] = "auto"
+    hotkey_explain: str = _HK_EXPLAIN
+    hotkey_ocr: str = _HK_OCR
+    hotkey_toggle_hide: str = _HK_HIDE
+    ocr_engine: Literal["auto", "tesseract", "winrt", "macos_vision"] = "auto"
     tesseract_path: str = ""
     ocr_languages: str = "eng+rus"
     allow_clipboard_fallback: bool = True
@@ -172,6 +182,19 @@ class SRSReminderSettings(BaseModel):
     interval_minutes: int = Field(default=45, ge=5, le=720)
     prefer_quiz: bool = True
     max_daily_reminders: int = Field(default=15, ge=1, le=100)
+
+
+class ProactiveSettings(BaseModel):
+    """Smart non-intrusive appearance: silent while typing, quizzes gently during pauses."""
+
+    enabled: bool = True
+    screen_quiz_enabled: bool = True
+    min_idle_seconds: int = Field(default=12, ge=3, le=180)
+    max_idle_seconds: int = Field(default=300, ge=30, le=3600)
+    question_interval_minutes: int = Field(default=20, ge=2, le=240)
+    auto_hide_while_working: bool = False
+    dismiss_on_typing: bool = True
+    auto_save_quiz_words: bool = True
 
 
 class PrivacySettings(BaseModel):
@@ -193,6 +216,7 @@ class AppConfig(BaseModel):
     ai: AISettings = Field(default_factory=AISettings)
     capture: CaptureSettings = Field(default_factory=CaptureSettings)
     srs: SRSReminderSettings = Field(default_factory=SRSReminderSettings)
+    proactive: ProactiveSettings = Field(default_factory=ProactiveSettings)
     privacy: PrivacySettings = Field(default_factory=PrivacySettings)
 
 
@@ -203,6 +227,7 @@ class ConfigManager:
         self.data_dir = data_dir if data_dir is not None else get_data_dir()
         self.data_dir.mkdir(parents=True, exist_ok=True)
         (self.data_dir / "sprites").mkdir(parents=True, exist_ok=True)
+        (self.data_dir / "cache").mkdir(parents=True, exist_ok=True)
         self.config_path = self.data_dir / "config.json"
         self.config = self.load()
 
@@ -240,6 +265,12 @@ class ConfigManager:
     @property
     def sprites_dir(self) -> Path:
         path = self.data_dir / "sprites"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    @property
+    def cache_dir(self) -> Path:
+        path = self.data_dir / "cache"
         path.mkdir(parents=True, exist_ok=True)
         return path
 

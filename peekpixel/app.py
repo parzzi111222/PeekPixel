@@ -1,30 +1,47 @@
-"""Main PeekPixel application coordinator wiring overlay, capture, LLM, SRS, tray, and DND."""
+"""Main PeekPixel application coordinator — low-RAM lazy UI + Smart Pause Assistant (Windows & macOS)."""
 
 from __future__ import annotations
 
 import os
 import sys
+import time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-from PIL import Image
 from PySide6.QtCore import QObject, QThread, QTimer, Signal
 from PySide6.QtWidgets import QApplication
 
 from peekpixel import APP_NAME, APP_VERSION
-from peekpixel.capture import CaptureResult, capture_active_text, run_ocr_on_image
+from peekpixel.capture import (
+    CaptureResult,
+    capture_active_text,
+    capture_window_context_for_quiz,
+    run_ocr_on_image,
+)
 from peekpixel.config import AISettings, AppConfig, CaptureSettings, ConfigManager
 from peekpixel.database import VocabularyDB
 from peekpixel.hotkeys import GlobalHotkeyManager
-from peekpixel.llm import ExplanationResult, GeminiClient, GeminiError
-from peekpixel.pixelizer import SpriteAnimation, process_character_sprite
+from peekpixel.llm import ExplanationResult, GeminiClient, GeminiError, ScreenQuiz
+from peekpixel.platform_utils import (
+    IS_WINDOWS,
+    get_user_idle_seconds,
+    trim_process_memory,
+)
 from peekpixel.privacy import PrivacyGuard, is_fullscreen_or_game_active
-from peekpixel.ui.bubble import SpeechBubble
+from peekpixel.sprite_cache import (
+    CachedSprite,
+    load_or_build_sprite_cache,
+    save_animation_to_cache,
+)
 from peekpixel.ui.overlay import CharacterOverlay
-from peekpixel.ui.settings_window import SettingsWindow
-from peekpixel.ui.snipper import RegionSnipper
 from peekpixel.ui.theme import build_app_icon, build_stylesheet
 from peekpixel.ui.tray import TrayController
-from peekpixel.ui.vocabulary_window import VocabularyWindow
+
+if TYPE_CHECKING:
+    from peekpixel.ui.bubble import SpeechBubble
+    from peekpixel.ui.settings_window import SettingsWindow
+    from peekpixel.ui.snipper import RegionSnipper
+    from peekpixel.ui.vocabulary_window import VocabularyWindow
 
 
 class _ExplainWorker(QThread):
@@ -66,21 +83,60 @@ class _ExplainWorker(QThread):
             self.failed.emit(f"Непредвиденная ошибка ИИ: {exc}")
 
 
+class _ScreenQuizWorker(QThread):
+    succeeded = Signal(object, bool)  # ScreenQuiz | None, is_proactive
+    failed = Signal(str, bool)
+
+    def __init__(
+        self,
+        ai_settings: AISettings,
+        *,
+        window_title: str,
+        process_name: str,
+        context_snippet: str,
+        avoid_phrases: list[str],
+        proactive: bool,
+    ) -> None:
+        super().__init__()
+        self._ai_settings = ai_settings
+        self._window_title = window_title
+        self._process_name = process_name
+        self._context_snippet = context_snippet
+        self._avoid_phrases = avoid_phrases
+        self._proactive = proactive
+
+    def run(self) -> None:
+        client = GeminiClient(self._ai_settings)
+        try:
+            quiz = client.generate_screen_quiz(
+                window_title=self._window_title,
+                process_name=self._process_name,
+                context_snippet=self._context_snippet,
+                avoid_phrases=self._avoid_phrases,
+            )
+            self.succeeded.emit(quiz, self._proactive)
+        except GeminiError as exc:
+            self.failed.emit(str(exc), self._proactive)
+        except Exception as exc:
+            self.failed.emit(f"Ошибка генерации вопроса: {exc}", self._proactive)
+
+
 class _OcrWorker(QThread):
     finished_ocr = Signal(str, str, str)  # text, engine, error
 
-    def __init__(self, image: Image.Image, settings: CaptureSettings) -> None:
+    def __init__(self, image, settings: CaptureSettings) -> None:
         super().__init__()
         self._image = image
         self._settings = settings
 
     def run(self) -> None:
         text, engine, err = run_ocr_on_image(self._image, self._settings)
+        self._image = None
         self.finished_ocr.emit(text, engine, err)
 
 
 class PeekPixelApp(QObject):
-    """Top-level desktop companion controller."""
+    """Top-level desktop companion controller optimized for minimal idle RAM & non-intrusive pauses."""
 
     def __init__(
         self,
@@ -104,32 +160,39 @@ class PeekPixelApp(QObject):
 
         self._manually_hidden = False
         self._auto_hidden_fullscreen = False
+        self._auto_hidden_working = False
         self._fullscreen_active = False
         self._last_external_hwnd: int = 0
         self._last_result: ExplanationResult | None = None
-        self._explain_worker: _ExplainWorker | None = None
-        self._ocr_worker: _OcrWorker | None = None
-        self._daily_reminders_shown = 0
 
-        # Apply global theme & icon
+        self._explain_worker: _ExplainWorker | None = None
+        self._quiz_worker: _ScreenQuizWorker | None = None
+        self._ocr_worker: _OcrWorker | None = None
+
+        # Smart Pause Assistant state
+        self._last_proactive_at: float = time.monotonic() - 600.0
+        self._proactive_popup_opened_at: float = 0.0
+        self._daily_reminders_shown = 0
+        self._session_asked_phrases: list[str] = []
+
+        # Lazy UI windows (created only when actually opened, freed on close!)
+        self._bubble: SpeechBubble | None = None
+        self._snipper: RegionSnipper | None = None
+        self._settings_win: SettingsWindow | None = None
+        self._vocab_win: VocabularyWindow | None = None
+
+        # Apply lightweight global theme & bundled icon (zero PIL/numpy imported!)
         self.icon = build_app_icon(self.config.character.preset_id)
         self.qt_app.setWindowIcon(self.icon)
         self.qt_app.setStyleSheet(build_stylesheet(self.config.overlay.theme))
 
-        # Build initial sprite animation
-        self.animation: SpriteAnimation = process_character_sprite(self.config.character)
-
-        # Core UI components
-        self.overlay = CharacterOverlay(self.config.overlay, self.animation)
-        self.bubble = SpeechBubble(theme=self.config.overlay.theme)
-        self.snipper = RegionSnipper()
-        self.settings_win = SettingsWindow(
-            self.config,
-            data_dir=self.config_mgr.data_dir,
-            sprites_dir=self.config_mgr.sprites_dir,
-            privacy_guard=self.privacy_guard,
+        # Load cached sprite PNG frames directly without loading numpy/PIL on subsequent runs
+        self.cached_sprite: CachedSprite = load_or_build_sprite_cache(
+            self.config.character, self.config_mgr.cache_dir
         )
-        self.vocab_win = VocabularyWindow(self.db)
+
+        # Only the tiny overlay + tray live permanently in RAM
+        self.overlay = CharacterOverlay(self.config.overlay, self.cached_sprite)
 
         self.tray: TrayController | None = None
         if enable_tray:
@@ -139,25 +202,89 @@ class PeekPixelApp(QObject):
         if enable_hotkeys:
             self.hotkeys = GlobalHotkeyManager(self.qt_app)
 
-        self._wire_signals()
+        self._wire_core_signals()
         self._register_hotkeys()
 
-        # SRS periodic reminder timer
-        self._srs_timer = QTimer(self)
-        self._srs_timer.timeout.connect(self._on_srs_reminder_tick)
-        self._configure_srs_timer()
+        # Combined lightweight 2s watchdog: fullscreen detection + Smart Pause Assistant
+        self._watchdog_timer = QTimer(self)
+        self._watchdog_timer.setInterval(2000)
+        self._watchdog_timer.timeout.connect(self._on_watchdog_tick)
+        self._watchdog_timer.start()
 
-        # Lightweight fullscreen/gaming watchdog (inspects only window geometry, never content)
-        self._fs_timer = QTimer(self)
-        self._fs_timer.setInterval(2000)
-        self._fs_timer.timeout.connect(self._check_fullscreen_state)
-        self._fs_timer.start()
+    # --- Lazy UI window accessors (keep idle RAM ultra-low) ---
 
-    def _wire_signals(self) -> None:
-        # Overlay signals
+    @property
+    def bubble(self) -> SpeechBubble:
+        if self._bubble is None:
+            from peekpixel.ui.bubble import SpeechBubble
+
+            b = SpeechBubble(theme=self.config.overlay.theme)
+            b.manual_query_submitted.connect(self._on_manual_query)
+            b.follow_up_requested.connect(self._on_follow_up)
+            b.ocr_requested.connect(self.trigger_ocr_snip)
+            b.save_toggled.connect(self._on_toggle_save_word)
+            b.review_rated.connect(self._on_review_rated)
+            b.screen_quiz_answered.connect(self._on_screen_quiz_answered)
+            b.screen_quiz_save_clicked.connect(self._on_screen_quiz_save_clicked)
+            b.open_settings_requested.connect(self.open_settings)
+            b.closed.connect(self._on_bubble_closed)
+            self._bubble = b
+        return self._bubble
+
+    @property
+    def settings_win(self) -> SettingsWindow:
+        if self._settings_win is None:
+            from peekpixel.ui.settings_window import SettingsWindow
+
+            win = SettingsWindow(
+                self.config,
+                data_dir=self.config_mgr.data_dir,
+                sprites_dir=self.config_mgr.sprites_dir,
+                privacy_guard=self.privacy_guard,
+            )
+            win.config_saved.connect(self._on_config_saved)
+            win.character_applied.connect(self._on_character_applied)
+            win.window_closed.connect(self._release_settings_window)
+            self._settings_win = win
+        return self._settings_win
+
+    @property
+    def vocab_win(self) -> VocabularyWindow:
+        if self._vocab_win is None:
+            from peekpixel.ui.vocabulary_window import VocabularyWindow
+
+            win = VocabularyWindow(self.db)
+            win.start_review_requested.connect(lambda: self.trigger_review(manual=True))
+            win.finished.connect(self._release_vocab_window)
+            self._vocab_win = win
+        return self._vocab_win
+
+    def _release_settings_window(self) -> None:
+        if self._settings_win is not None:
+            w = self._settings_win
+            self._settings_win = None
+            w.deleteLater()
+            QTimer.singleShot(250, trim_process_memory)
+
+    def _release_vocab_window(self) -> None:
+        if self._vocab_win is not None:
+            w = self._vocab_win
+            self._vocab_win = None
+            w.deleteLater()
+            QTimer.singleShot(250, trim_process_memory)
+
+    def _release_snipper(self) -> None:
+        if self._snipper is not None:
+            s = self._snipper
+            self._snipper = None
+            s.deleteLater()
+            QTimer.singleShot(250, trim_process_memory)
+
+    def _wire_core_signals(self) -> None:
         self.overlay.clicked.connect(self._on_character_clicked)
         self.overlay.explain_requested.connect(lambda: self.trigger_explain(via_hotkey=False))
         self.overlay.ocr_requested.connect(self.trigger_ocr_snip)
+        self.overlay.screen_quiz_requested.connect(lambda: self.trigger_screen_quiz(manual=True))
         self.overlay.input_requested.connect(self.show_manual_input)
         self.overlay.review_requested.connect(lambda: self.trigger_review(manual=True))
         self.overlay.vocabulary_requested.connect(self.open_vocabulary)
@@ -168,59 +295,56 @@ class PeekPixelApp(QObject):
         self.overlay.position_changed.connect(self._on_overlay_moved)
         self.overlay.scale_changed.connect(self._on_overlay_scaled)
 
-        # Bubble signals
-        self.bubble.manual_query_submitted.connect(self._on_manual_query)
-        self.bubble.follow_up_requested.connect(self._on_follow_up)
-        self.bubble.ocr_requested.connect(self.trigger_ocr_snip)
-        self.bubble.save_toggled.connect(self._on_toggle_save_word)
-        self.bubble.review_rated.connect(self._on_review_rated)
-        self.bubble.open_settings_requested.connect(self.open_settings)
-        self.bubble.closed.connect(self._on_bubble_closed)
-
-        # Snipper signals
-        self.snipper.region_captured.connect(self._on_snip_captured)
-        self.snipper.cancelled.connect(self._on_snip_cancelled)
-
-        # Settings & Vocabulary signals
-        self.settings_win.config_saved.connect(self._on_config_saved)
-        self.settings_win.character_applied.connect(self._on_character_applied)
-        self.vocab_win.start_review_requested.connect(lambda: self.trigger_review(manual=True))
-
-        # Tray signals
         if self.tray is not None:
             self.tray.explain_requested.connect(lambda: self.trigger_explain(via_hotkey=False))
             self.tray.ocr_requested.connect(self.trigger_ocr_snip)
+            self.tray.screen_quiz_requested.connect(lambda: self.trigger_screen_quiz(manual=True))
             self.tray.review_requested.connect(lambda: self.trigger_review(manual=True))
             self.tray.vocabulary_requested.connect(self.open_vocabulary)
             self.tray.settings_requested.connect(self.open_settings)
             self.tray.toggle_visibility_requested.connect(self.toggle_hide_character)
+            self.tray.auto_hide_toggled.connect(self.set_auto_hide_working)
             self.tray.dnd_toggled.connect(self.set_manual_dnd)
             self.tray.quit_requested.connect(self.quit_app)
 
-        # Global hotkeys
         if self.hotkeys is not None:
             self.hotkeys.triggered.connect(self._on_hotkey_triggered)
 
     def start(self, *, show_welcome: bool = True) -> None:
         self.overlay.set_dnd(self.config.privacy.dnd_manual)
-        self.overlay.show()
+        if self.config.proactive.auto_hide_while_working and self.config.ai.api_key:
+            self._auto_hidden_working = True
+            self.overlay.hide()
+        else:
+            self.overlay.show()
+
         if self.tray is not None:
             self.tray.show()
-            self.tray.update_state(
-                hidden=self._manually_hidden, dnd=self.config.privacy.dnd_manual
-            )
+            self._sync_tray_state()
+
         if show_welcome and not self.config.ai.api_key:
             QTimer.singleShot(
                 700,
                 lambda: self.bubble.show_notice(
                     "Добро пожаловать в PeekPixel!",
                     f"Выделите текст и нажмите {self.config.capture.hotkey_explain} или используйте OCR ({self.config.capture.hotkey_ocr}).\n\n"
-                    "Чтобы включить умный контекстный разбор через Gemini, укажите ваш API-ключ в Настройках.",
+                    "Чтобы включить умный разбор и вопросы по экрану в паузах, укажите Gemini API-ключ в Настройках.",
                     self.overlay.character_anchor_rect(),
                     badge="PEEKPIXEL • СТАРТ",
                     show_settings_btn=True,
                     settings_tab=1,
                 ),
+            )
+
+        # Trim startup working set once Qt finishes initial paint
+        QTimer.singleShot(1500, trim_process_memory)
+
+    def _sync_tray_state(self) -> None:
+        if self.tray is not None:
+            self.tray.update_state(
+                hidden=self._manually_hidden or not self.overlay.isVisible(),
+                dnd=self.config.privacy.dnd_manual,
+                auto_hide_working=self.config.proactive.auto_hide_while_working,
             )
 
     def _register_hotkeys(self) -> None:
@@ -239,7 +363,7 @@ class PeekPixelApp(QObject):
         elif name == "toggle_hide":
             self.toggle_hide_character()
 
-    # --- Core Actions ---
+    # --- Core On-Demand Actions ---
 
     def _on_character_clicked(self) -> None:
         action = self.config.overlay.click_action
@@ -248,8 +372,8 @@ class PeekPixelApp(QObject):
         elif action == "input":
             self.show_manual_input()
         else:
-            if self.bubble.isVisible():
-                self.bubble.dismiss()
+            if self._bubble is not None and self._bubble.isVisible():
+                self._bubble.dismiss()
             else:
                 self.show_manual_input()
 
@@ -263,12 +387,11 @@ class PeekPixelApp(QObject):
         )
 
     def trigger_explain(self, *, via_hotkey: bool = True) -> None:
-        """On-demand capture & contextual analysis of selected/active text."""
-        import ctypes
-        from ctypes import wintypes
-
         target_hwnd: int | None = None
-        if not via_hotkey:
+        if IS_WINDOWS and not via_hotkey:
+            import ctypes
+            from ctypes import wintypes
+
             cur_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
             pid = wintypes.DWORD(0)
             if cur_hwnd:
@@ -297,7 +420,6 @@ class PeekPixelApp(QObject):
             return
 
         if not capture.text.strip():
-            # Nothing selected — open quick input + OCR shortcut cleanly
             self.show_manual_input()
             return
 
@@ -309,8 +431,8 @@ class PeekPixelApp(QObject):
         )
 
     def trigger_ocr_snip(self) -> None:
-        """Open on-demand interactive screen region OCR snipper (privacy checked first)."""
         from peekpixel.capture import inspect_foreground_window
+        from peekpixel.ui.snipper import RegionSnipper
 
         ctx, _, _ = inspect_foreground_window()
         decision = self.privacy_guard.check(ctx)
@@ -326,23 +448,38 @@ class PeekPixelApp(QObject):
             )
             return
 
-        self.bubble.hide()
+        if self._bubble is not None:
+            self._bubble.hide()
         self.overlay.hide()
-        QTimer.singleShot(110, self.snipper.start_capture)
+
+        self._snipper = RegionSnipper()
+        self._snipper.region_captured.connect(self._on_snip_captured)
+        self._snipper.cancelled.connect(self._on_snip_cancelled)
+        QTimer.singleShot(110, self._snipper.start_capture)
 
     def _on_snip_cancelled(self) -> None:
-        if not self._manually_hidden and not self._auto_hidden_fullscreen:
+        self._release_snipper()
+        if not self._manually_hidden and not self._auto_hidden_fullscreen and not self._auto_hidden_working:
             self.overlay.show()
 
-    def _on_snip_captured(self, pil_image: Image.Image) -> None:
-        if not self._manually_hidden:
-            self.overlay.show()
+    def _on_snip_captured(self, pil_image) -> None:
+        self._release_snipper()
+        self._ensure_overlay_visible()
         self.overlay.set_state("thinking")
-        self.bubble.show_loading("Распознаю текст с экрана (OCR)…", self.overlay.character_anchor_rect())
+        self.bubble.show_loading(
+            "Распознаю текст с экрана (OCR)…", self.overlay.character_anchor_rect()
+        )
 
         self._ocr_worker = _OcrWorker(pil_image, self.config.capture)
         self._ocr_worker.finished_ocr.connect(self._on_ocr_done)
+        self._ocr_worker.finished.connect(self._cleanup_ocr_worker)
         self._ocr_worker.start()
+
+    def _cleanup_ocr_worker(self) -> None:
+        if self._ocr_worker is not None:
+            self._ocr_worker.deleteLater()
+            self._ocr_worker = None
+        QTimer.singleShot(300, trim_process_memory)
 
     def _on_ocr_done(self, text: str, engine: str, error: str) -> None:
         if error:
@@ -367,7 +504,6 @@ class PeekPixelApp(QObject):
             )
             return
 
-        # If API key is missing, prefill manual input with recognized text so user still sees OCR output!
         if not self.config.ai.api_key.strip():
             self.show_manual_input(prefill_phrase=text)
             return
@@ -432,7 +568,13 @@ class PeekPixelApp(QObject):
         )
         self._explain_worker.succeeded.connect(self._on_explain_succeeded)
         self._explain_worker.failed.connect(self._on_explain_failed)
+        self._explain_worker.finished.connect(self._cleanup_explain_worker)
         self._explain_worker.start()
+
+    def _cleanup_explain_worker(self) -> None:
+        if self._explain_worker is not None:
+            self._explain_worker.deleteLater()
+            self._explain_worker = None
 
     def _on_explain_succeeded(self, result: ExplanationResult) -> None:
         self._last_result = result
@@ -441,8 +583,8 @@ class PeekPixelApp(QObject):
             try:
                 self.db.upsert_entry(result.to_vocab_entry())
                 saved = True
-                if self.vocab_win.isVisible():
-                    self.vocab_win.refresh()
+                if self._vocab_win is not None and self._vocab_win.isVisible():
+                    self._vocab_win.refresh()
             except Exception:
                 saved = False
         else:
@@ -473,29 +615,150 @@ class PeekPixelApp(QObject):
             self.db.upsert_entry(result.to_vocab_entry())
             self.bubble.set_saved_state(True)
             self.overlay.trigger_happy_bounce()
-        if self.vocab_win.isVisible():
-            self.vocab_win.refresh()
+        if self._vocab_win is not None and self._vocab_win.isVisible():
+            self._vocab_win.refresh()
 
-    # --- Spaced Repetition Reviews ---
+    # --- Smart Pause Assistant ("Пока печатаешь — молчит; в паузе спрашивает по экрану / повторяет") ---
 
-    def _configure_srs_timer(self) -> None:
-        if self.config.srs.enabled:
-            ms = max(5, int(self.config.srs.interval_minutes)) * 60 * 1000
-            self._srs_timer.start(ms)
-        else:
-            self._srs_timer.stop()
-
-    def _on_srs_reminder_tick(self) -> None:
-        if (
-            not self.config.srs.enabled
-            or self.config.privacy.dnd_manual
-            or self._manually_hidden
-            or self._fullscreen_active
-            or self.bubble.isVisible()
-            or self._daily_reminders_shown >= self.config.srs.max_daily_reminders
-        ):
+    def trigger_screen_quiz(self, *, manual: bool = True) -> None:
+        """Ask a concise quiz question based on the user's currently open window."""
+        if not self.config.ai.api_key.strip():
+            if manual:
+                self._ensure_overlay_visible()
+                self.bubble.show_notice(
+                    "Нужен Gemini API ключ",
+                    "Чтобы кот задавал вопросы по открытому окну, укажите Gemini API-ключ в Настройках.",
+                    self.overlay.character_anchor_rect(),
+                    badge="🎯 ВОПРОС ПО ЭКРАНУ",
+                    show_settings_btn=True,
+                    settings_tab=1,
+                )
             return
-        self.trigger_review(manual=False)
+
+        if self._quiz_worker is not None:
+            return
+
+        wctx = capture_window_context_for_quiz(self.privacy_guard, own_pid=self._own_pid)
+        if not wctx.allowed:
+            if manual:
+                self._ensure_overlay_visible()
+                self.bubble.show_notice(
+                    "Не удалось задать вопрос по окну",
+                    wctx.block_reason or "Откройте статью, таблицу, редактор или браузер (не из списка исключений).",
+                    self.overlay.character_anchor_rect(),
+                    badge="🎯 ВОПРОС ПО ЭКРАНУ",
+                )
+            return
+
+        if manual:
+            self._ensure_overlay_visible()
+            self.overlay.set_state("thinking")
+            self.bubble.show_loading(
+                f"Подбираю вопрос по теме: {wctx.window_title[:70]}",
+                self.overlay.character_anchor_rect(),
+            )
+
+        avoid = list(set(self.db.get_recent_phrases(20) + self._session_asked_phrases[-15:]))
+        self._quiz_worker = _ScreenQuizWorker(
+            self.config.ai.model_copy(deep=True),
+            window_title=wctx.window_title,
+            process_name=wctx.process_name,
+            context_snippet=wctx.context_snippet,
+            avoid_phrases=avoid,
+            proactive=not manual,
+        )
+        self._quiz_worker.succeeded.connect(self._on_screen_quiz_ready)
+        self._quiz_worker.failed.connect(self._on_screen_quiz_failed)
+        self._quiz_worker.finished.connect(self._cleanup_quiz_worker)
+        self._quiz_worker.start()
+
+    def _cleanup_quiz_worker(self) -> None:
+        if self._quiz_worker is not None:
+            self._quiz_worker.deleteLater()
+            self._quiz_worker = None
+
+    def _on_screen_quiz_ready(self, quiz: ScreenQuiz | None, proactive: bool) -> None:
+        if quiz is None:
+            if not proactive:
+                self.overlay.set_state("idle")
+                self.bubble.show_notice(
+                    "Не удалось составить вопрос",
+                    "Попробуйте снова на странице с текстовым заголовком или статьёй.",
+                    self.overlay.character_anchor_rect(),
+                    badge="🎯 ВОПРОС ПО ЭКРАНУ",
+                )
+            return
+
+        # If proactive, double-check user hasn't resumed typing or entered a fullscreen game while Gemini replied!
+        if proactive:
+            idle_now = get_user_idle_seconds()
+            if (
+                idle_now < max(2.0, self.config.proactive.min_idle_seconds * 0.5)
+                or self._fullscreen_active
+                or self.config.privacy.dnd_manual
+                or self._manually_hidden
+                or (self._bubble is not None and self._bubble.isVisible())
+            ):
+                return
+
+        self._last_proactive_at = time.monotonic()
+        self._proactive_popup_opened_at = time.monotonic()
+        self._session_asked_phrases.append(quiz.phrase)
+        if len(self._session_asked_phrases) > 30:
+            self._session_asked_phrases = self._session_asked_phrases[-30:]
+
+        self._auto_hidden_working = False
+        if not self.overlay.isVisible():
+            self.overlay.show()
+        self.overlay.raise_()
+        self.overlay.set_state("talking")
+        self.bubble.show_screen_quiz(
+            quiz, self.overlay.character_anchor_rect(), proactive=proactive
+        )
+        self._sync_tray_state()
+
+    def _on_screen_quiz_failed(self, err: str, proactive: bool) -> None:
+        if not proactive:
+            self.overlay.set_state("idle")
+            self.bubble.show_notice(
+                "Ошибка вопроса по экрану",
+                err,
+                self.overlay.character_anchor_rect(),
+                badge="⚠ ОШИБКА ИИ",
+                show_settings_btn=True,
+                settings_tab=1,
+            )
+
+    def _on_screen_quiz_answered(self, quiz: ScreenQuiz, correct: bool) -> None:
+        if correct:
+            self.overlay.trigger_happy_bounce()
+        if self.config.proactive.auto_save_quiz_words:
+            try:
+                entry = self.db.upsert_entry(quiz.to_vocab_entry())
+                if entry.id is not None:
+                    # Schedule next review: 2 days if correct, 10m/soon if wrong
+                    self.db.record_review(entry.id, quality=4 if correct else 1)
+                self.bubble.set_screen_quiz_saved(True)
+                if self._vocab_win is not None and self._vocab_win.isVisible():
+                    self._vocab_win.refresh()
+            except Exception:
+                pass
+
+    def _on_screen_quiz_save_clicked(self, quiz: ScreenQuiz) -> None:
+        existing = self.db.get_by_phrase(quiz.phrase)
+        if existing and existing.id is not None:
+            self.db.delete_entry(existing.id)
+            self.bubble.set_screen_quiz_saved(False)
+        else:
+            entry = self.db.upsert_entry(quiz.to_vocab_entry())
+            if entry.id is not None:
+                self.db.record_review(entry.id, quality=4)
+            self.bubble.set_screen_quiz_saved(True)
+            self.overlay.trigger_happy_bounce()
+        if self._vocab_win is not None and self._vocab_win.isVisible():
+            self._vocab_win.refresh()
+
+    # --- Spaced Repetition ("Повторение без уроков") ---
 
     def trigger_review(self, *, manual: bool = True) -> None:
         entry = self.db.get_next_review_candidate(include_upcoming=manual)
@@ -504,7 +767,7 @@ class PeekPixelApp(QObject):
                 self._ensure_overlay_visible()
                 self.bubble.show_notice(
                     "Словарь пока пуст",
-                    "Разберите хотя бы одну английскую фразу — она сохранится в словарь и появится здесь для повторения!",
+                    "Разберите любую фразу или ответьте на вопрос по экрану — слово сохранится и вернётся на повторение через пару дней!",
                     self.overlay.character_anchor_rect(),
                     badge="🧠 ПОВТОРЕНИЕ",
                 )
@@ -512,7 +775,10 @@ class PeekPixelApp(QObject):
 
         if not manual:
             self._daily_reminders_shown += 1
+            self._last_proactive_at = time.monotonic()
+            self._proactive_popup_opened_at = time.monotonic()
 
+        self._auto_hidden_working = False
         self._ensure_overlay_visible()
         self.overlay.set_state("talking")
         distractors = (
@@ -523,12 +789,13 @@ class PeekPixelApp(QObject):
             distractors=distractors,
             prefer_quiz=self.config.srs.prefer_quiz,
             anchor_rect=self.overlay.character_anchor_rect(),
+            proactive=not manual,
         )
 
     def _on_review_rated(self, entry_id: int, quality: int) -> None:
         self.db.record_review(entry_id, quality)
-        if self.vocab_win.isVisible():
-            self.vocab_win.refresh()
+        if self._vocab_win is not None and self._vocab_win.isVisible():
+            self._vocab_win.refresh()
         if quality >= 4:
             self.overlay.trigger_happy_bounce()
 
@@ -544,114 +811,197 @@ class PeekPixelApp(QObject):
                 distractors=distractors,
                 prefer_quiz=self.config.srs.prefer_quiz,
                 anchor_rect=self.overlay.character_anchor_rect(),
+                proactive=False,
             )
         else:
             self.bubble.show_notice(
                 "Отличная работа!",
-                "Все запланированные на сейчас слова повторены. Я напомню, когда придёт время следующих карточек!",
+                "Все запланированные слова повторены. Напомню через пару дней и через неделю!",
                 self.overlay.character_anchor_rect(),
                 badge="✓ ПОВТОРЕНИЕ ЗАВЕРШЕНО",
             )
 
-    # --- Overlay / Window / DND Management ---
+    # --- Combined Watchdog: Fullscreen Gaming Mode + Smart Pause Assistant ---
+
+    def _on_watchdog_tick(self) -> None:
+        # 1. Remember last external foreground window on Windows (metadata handle only)
+        if IS_WINDOWS:
+            try:
+                import ctypes
+                from ctypes import wintypes
+
+                cur_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
+                if cur_hwnd:
+                    pid = wintypes.DWORD(0)
+                    ctypes.windll.user32.GetWindowThreadProcessId(cur_hwnd, ctypes.byref(pid))
+                    if int(pid.value) != self._own_pid:
+                        self._last_external_hwnd = cur_hwnd
+            except Exception:
+                pass
+
+        # 2. Fullscreen / Gaming auto-hide
+        if self.config.privacy.auto_hide_fullscreen:
+            fs_now = is_fullscreen_or_game_active(own_pid=self._own_pid)
+            self._fullscreen_active = fs_now
+            if fs_now and self.config.privacy.fullscreen_behavior == "hide":
+                if not self._auto_hidden_fullscreen and not self._manually_hidden:
+                    self._auto_hidden_fullscreen = True
+                    if self._bubble is not None:
+                        self._bubble.hide()
+                    self.overlay.hide()
+                return
+            elif not fs_now and self._auto_hidden_fullscreen:
+                self._auto_hidden_fullscreen = False
+                if not self._manually_hidden and not self._auto_hidden_working:
+                    self.overlay.show()
+        else:
+            self._fullscreen_active = False
+
+        # 3. Smart Pause Assistant ("Пока печатаешь, кот молчит")
+        pro = self.config.proactive
+        idle_sec = get_user_idle_seconds()
+        bubble_visible = self._bubble is not None and self._bubble.isVisible()
+
+        # Softly step aside if user resumes typing/working during a proactive popup
+        if (
+            bubble_visible
+            and self._bubble is not None
+            and self._bubble.is_proactive_popup
+            and pro.dismiss_on_typing
+            and idle_sec < 1.2
+            and (time.monotonic() - self._proactive_popup_opened_at) >= 5.0
+            and not self._bubble.underMouse()
+            and not self.overlay.underMouse()
+        ):
+            self._bubble.dismiss()
+            if pro.auto_hide_while_working:
+                self._auto_hidden_working = True
+                self.overlay.hide()
+                self._sync_tray_state()
+            return
+
+        # Keep character politely tucked away while actively working if auto_hide_while_working is ON
+        if (
+            pro.auto_hide_while_working
+            and not bubble_visible
+            and not self.overlay.underMouse()
+            and self.overlay.isVisible()
+            and idle_sec < pro.min_idle_seconds
+            and (time.monotonic() - self._proactive_popup_opened_at) >= 12.0
+        ):
+            self._auto_hidden_working = True
+            self.overlay.hide()
+            self._sync_tray_state()
+            return
+
+        # Decide whether to gently appear with a due SRS review or Screen Context Quiz
+        if (
+            not pro.enabled
+            or self.config.privacy.dnd_manual
+            or self._manually_hidden
+            or self._fullscreen_active
+            or bubble_visible
+            or self._settings_win is not None
+            or self._vocab_win is not None
+        ):
+            return
+
+        # Trigger strictly during a natural user pause (not while typing, and not on an unattended PC)
+        if not (pro.min_idle_seconds <= idle_sec <= pro.max_idle_seconds):
+            return
+
+        min_gap_sec = max(120.0, float(pro.question_interval_minutes) * 60.0)
+        if (time.monotonic() - self._last_proactive_at) < min_gap_sec:
+            return
+
+        # Priority 1: Due Spaced Repetition word ("Повторение без уроков")
+        if (
+            self.config.srs.enabled
+            and self._daily_reminders_shown < self.config.srs.max_daily_reminders
+        ):
+            due_entry = self.db.get_next_review_candidate(include_upcoming=False)
+            if due_entry is not None:
+                self.trigger_review(manual=False)
+                return
+
+        # Priority 2: Screen Context Quiz ("Вопросы по экрану")
+        if pro.screen_quiz_enabled and self.config.ai.api_key.strip():
+            self._last_proactive_at = time.monotonic()  # prevent rapid retries on excluded windows
+            self.trigger_screen_quiz(manual=False)
+
+    # --- Overlay / Window / Settings Management ---
 
     def _on_bubble_closed(self) -> None:
         self.overlay.set_state("dnd" if self.config.privacy.dnd_manual else "idle")
+        if self.config.proactive.auto_hide_while_working and not self.overlay.underMouse():
+            self._auto_hidden_working = True
+            self.overlay.hide()
+            self._sync_tray_state()
 
     def _on_overlay_moved(self, x: int, y: int) -> None:
         self.config.overlay.pos_x = x
         self.config.overlay.pos_y = y
         self.config_mgr.save(self.config)
-        if self.bubble.isVisible():
-            self.bubble.show_near(self.overlay.character_anchor_rect())
+        if self._bubble is not None and self._bubble.isVisible():
+            self._bubble.show_near(self.overlay.character_anchor_rect())
 
     def _on_overlay_scaled(self, scale: float) -> None:
         self.config.overlay.scale = scale
         self.config_mgr.save(self.config)
 
     def _ensure_overlay_visible(self) -> None:
-        if self._manually_hidden:
-            self._manually_hidden = False
+        self._manually_hidden = False
+        self._auto_hidden_working = False
         if not self.overlay.isVisible():
             self.overlay.show()
         self.overlay.raise_()
-        if self.tray is not None:
-            self.tray.update_state(
-                hidden=self._manually_hidden, dnd=self.config.privacy.dnd_manual
-            )
+        self._sync_tray_state()
 
     def toggle_hide_character(self) -> None:
-        self._manually_hidden = not self._manually_hidden
-        if self._manually_hidden:
-            self.bubble.hide()
+        if self.overlay.isVisible():
+            self._manually_hidden = True
+            if self._bubble is not None:
+                self._bubble.hide()
             self.overlay.hide()
         else:
+            self._manually_hidden = False
+            self._auto_hidden_working = False
             self.overlay.show()
             self.overlay.raise_()
-        if self.tray is not None:
-            self.tray.update_state(
-                hidden=self._manually_hidden, dnd=self.config.privacy.dnd_manual
-            )
+        self._sync_tray_state()
+
+    def set_auto_hide_working(self, enabled: bool) -> None:
+        self.config.proactive.auto_hide_while_working = bool(enabled)
+        self.config_mgr.save(self.config)
+        if not enabled and not self._manually_hidden and not self._auto_hidden_fullscreen:
+            self._auto_hidden_working = False
+            self.overlay.show()
+        self._sync_tray_state()
 
     def set_manual_dnd(self, enabled: bool) -> None:
         self.config.privacy.dnd_manual = bool(enabled)
         self.config_mgr.save(self.config)
         self.overlay.set_dnd(self.config.privacy.dnd_manual)
-        if self.tray is not None:
-            self.tray.update_state(
-                hidden=self._manually_hidden, dnd=self.config.privacy.dnd_manual
-            )
-
-    def _check_fullscreen_state(self) -> None:
-        # Remember last non-self foreground window handle (never reads text or pixels)
-        try:
-            import ctypes
-            from ctypes import wintypes
-
-            cur_hwnd = int(ctypes.windll.user32.GetForegroundWindow() or 0)
-            if cur_hwnd:
-                pid = wintypes.DWORD(0)
-                ctypes.windll.user32.GetWindowThreadProcessId(cur_hwnd, ctypes.byref(pid))
-                if int(pid.value) != self._own_pid:
-                    self._last_external_hwnd = cur_hwnd
-        except Exception:
-            pass
-
-        if not self.config.privacy.auto_hide_fullscreen:
-            if self._auto_hidden_fullscreen:
-                self._auto_hidden_fullscreen = False
-                if not self._manually_hidden:
-                    self.overlay.show()
-            self._fullscreen_active = False
-            return
-
-        fs_now = is_fullscreen_or_game_active(own_pid=self._own_pid)
-        self._fullscreen_active = fs_now
-
-        if fs_now and self.config.privacy.fullscreen_behavior == "hide":
-            if not self._auto_hidden_fullscreen and not self._manually_hidden:
-                self._auto_hidden_fullscreen = True
-                self.bubble.hide()
-                self.overlay.hide()
-        elif not fs_now and self._auto_hidden_fullscreen:
-            self._auto_hidden_fullscreen = False
-            if not self._manually_hidden:
-                self.overlay.show()
+        self._sync_tray_state()
 
     def open_settings(self, tab_index: int = 0) -> None:
-        self.settings_win.reload_config(self.config)
-        self.settings_win.open_tab(tab_index)
+        win = self.settings_win
+        win.reload_config(self.config)
+        win.open_tab(tab_index)
 
     def open_vocabulary(self) -> None:
-        self.vocab_win.refresh()
-        self.vocab_win.show()
-        self.vocab_win.raise_()
-        self.vocab_win.activateWindow()
+        win = self.vocab_win
+        win.refresh()
+        win.show()
+        win.raise_()
+        win.activateWindow()
 
-    def _on_character_applied(self, char_settings, anim: SpriteAnimation) -> None:
+    def _on_character_applied(self, char_settings, anim) -> None:
         self.config.character = char_settings
-        self.animation = anim
-        self.overlay.set_animation(anim)
+        self.cached_sprite = save_animation_to_cache(
+            char_settings, anim, self.config_mgr.cache_dir
+        )
+        self.overlay.set_sprite(self.cached_sprite)
         self.overlay.trigger_happy_bounce()
         self.config_mgr.save(self.config)
 
@@ -660,37 +1010,43 @@ class PeekPixelApp(QObject):
         self.config_mgr.save(self.config)
         self.privacy_guard.update_settings(self.config.privacy)
         self.qt_app.setStyleSheet(build_stylesheet(self.config.overlay.theme))
-        self.bubble.apply_theme(self.config.overlay.theme)
+        if self._bubble is not None:
+            self._bubble.apply_theme(self.config.overlay.theme)
 
-        self.animation = process_character_sprite(self.config.character)
-        self.overlay.set_animation(self.animation)
+        self.cached_sprite = load_or_build_sprite_cache(
+            self.config.character, self.config_mgr.cache_dir
+        )
+        self.overlay.set_sprite(self.cached_sprite)
         self.overlay.apply_settings(self.config.overlay)
         self.overlay.set_dnd(self.config.privacy.dnd_manual)
 
         self._register_hotkeys()
-        self._configure_srs_timer()
-        if self.tray is not None:
-            self.tray.update_state(
-                hidden=self._manually_hidden, dnd=self.config.privacy.dnd_manual
-            )
+        if not self.config.proactive.auto_hide_while_working and not self._manually_hidden:
+            self._auto_hidden_working = False
+            self.overlay.show()
+        self._sync_tray_state()
 
     def quit_app(self) -> None:
-        self._fs_timer.stop()
-        self._srs_timer.stop()
+        self._watchdog_timer.stop()
         if self.hotkeys is not None:
             self.hotkeys.cleanup()
         if self.tray is not None:
             self.tray.hide()
-        self.bubble.close()
+        if self._bubble is not None:
+            self._bubble.close()
+        if self._snipper is not None:
+            self._snipper.close()
         self.overlay.close()
-        self.settings_win.close()
-        self.vocab_win.close()
+        if self._settings_win is not None:
+            self._settings_win.close()
+        if self._vocab_win is not None:
+            self._vocab_win.close()
         self.qt_app.quit()
 
 
 def run_application() -> int:
     """Create Qt application and start PeekPixel event loop."""
-    if os.name == "nt":
+    if IS_WINDOWS:
         try:
             import ctypes
 
