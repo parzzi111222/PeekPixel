@@ -110,10 +110,19 @@ def trim_process_memory() -> None:
 
 
 def configure_macos_overlay_window(widget) -> None:
-    """Allow overlay & speech bubble to float across macOS Spaces cleanly (optional AppKit hook)."""
+    """Allow overlay & speech bubble to float across macOS Spaces cleanly (Cocoa only)."""
     if not IS_MACOS:
         return
     try:
+        from PySide6.QtGui import QGuiApplication
+
+        # Guard against offscreen/headless Qt platforms where winId() is NOT an NSView* pointer
+        if QGuiApplication.platformName().lower() != "cocoa":
+            return
+        win_id = int(widget.winId())
+        if win_id < 0x10000:
+            return
+
         import objc  # type: ignore[import-not-found]
         from AppKit import (  # type: ignore[import-not-found]
             NSFloatingWindowLevel,
@@ -121,8 +130,8 @@ def configure_macos_overlay_window(widget) -> None:
             NSWindowCollectionBehaviorFullScreenAuxiliary,
         )
 
-        ns_view = objc.objc_object(c_void_p=int(widget.winId()))
-        ns_win = ns_view.window()
+        ns_view = objc.objc_object(c_void_p=win_id)
+        ns_win = ns_view.window() if hasattr(ns_view, "window") else None
         if ns_win is not None:
             ns_win.setLevel_(NSFloatingWindowLevel)
             ns_win.setCollectionBehavior_(
