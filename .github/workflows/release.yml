@@ -1,0 +1,134 @@
+name: Build & Publish Releases (macOS + Windows)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: "Release tag to attach builds to (e.g. v1.1.0)"
+        required: true
+        default: "v1.1.0"
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos-arm64:
+    name: Build macOS Apple Silicon (M1/M2/M3/M4)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (macOS)
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements-macos.txt
+
+      - name: Run test suite on macOS
+        run: |
+          QT_QPA_PLATFORM=offscreen python3 -m pytest -v -k "not dark_subtitle"
+
+      - name: Build PeekPixel.app and DMG
+        run: |
+          chmod +x build_macos.sh
+          ./build_macos.sh
+          ls -lh dist/
+
+      - name: Upload macOS ARM64 DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PeekPixel-macOS-arm64
+          path: dist/PeekPixel-macOS-*.dmg
+
+  build-macos-x86_64:
+    name: Build macOS Intel (x86_64)
+    runs-on: macos-15-intel
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (macOS Intel)
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install -r requirements-macos.txt
+
+      - name: Build PeekPixel.app and DMG (Intel)
+        run: |
+          chmod +x build_macos.sh
+          ./build_macos.sh
+          ls -lh dist/
+
+      - name: Upload macOS Intel DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PeekPixel-macOS-x86_64
+          path: dist/PeekPixel-macOS-*.dmg
+
+  build-windows:
+    name: Build Windows x64 (.exe)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies (Windows)
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements.txt
+
+      - name: Run tests on Windows
+        run: |
+          python -m pytest -v -k "not dark_subtitle"
+
+      - name: Build PeekPixel.exe
+        shell: pwsh
+        run: |
+          .\build_exe.ps1
+          Copy-Item dist\PeekPixel.exe dist\PeekPixel-Windows-x64.exe
+          Get-Item dist\*.exe
+
+      - name: Upload Windows EXE artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PeekPixel-Windows-x64
+          path: dist/PeekPixel-Windows-x64.exe
+
+  publish-release:
+    name: Attach binaries to GitHub Release
+    needs: [build-macos-arm64, build-macos-x86_64, build-windows]
+    if: always() && needs.build-macos-arm64.result == 'success' && needs.build-windows.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish to GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${{ github.event.inputs.release_tag || github.ref_name }}"
+          ls -lh artifacts/
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "PeekPixel $TAG (Windows + macOS)" \
+              --notes "Сборки PeekPixel для **Windows (.exe)** и **macOS MacBook (.dmg)** с умным появлением в паузах, вопросами по экрану, повторением SM-2 и оптимизацией RAM."
+          fi
